@@ -576,9 +576,11 @@ namespace LibreMetaverse.Http
                 // Fire callbacks for each event received
                 foreach (var osd in events)
                 {
-                    var evt = (OSDMap)osd;
+                    if (osd is not OSDMap evt) { Logger.Warn($"Skipping non-map event: {osd}"); continue; }
                     var msg = evt["message"].AsString();
-                    var body = (OSDMap)evt["body"];
+                    // Some events (e.g. SimConsoleResponse) carry a bare scalar as the body rather than a map.
+                    // Wrap it as { "body": <value> } so the message decoders can still read it.
+                    var body = evt["body"] as OSDMap ?? new OSDMap(1) { ["body"] = evt["body"] };
 
                     // Run handlers on the thread pool to avoid blocking the event loop. The catch has to
                     // be inside the task: it is what sees an exception thrown by the handler itself.
