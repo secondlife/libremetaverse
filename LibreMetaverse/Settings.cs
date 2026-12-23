@@ -70,8 +70,12 @@ namespace LibreMetaverse
         /// <summary>HTTP User-Agent string reported to servers</summary>
         public static string UserAgent = "LibreMetaverse";
 
-        /// <summary>The relative directory where external resources are kept</summary>
-        public static string ResourceDir = "linden";
+        /// <summary>The relative directory where external resources are kept. This is <see cref="ProcessSettings.ResourceDir"/>.</summary>
+        public static string ResourceDir
+        {
+            get => ProcessSettings.ResourceDir;
+            set => ProcessSettings.ResourceDir = value;
+        }
 
         /// <summary>IP address the client will bind to</summary>
         public static System.Net.IPAddress BindAddress = System.Net.IPAddress.Any;
@@ -85,14 +89,23 @@ namespace LibreMetaverse
         /// <summary>Capacity of the incoming UDP receive queue; packets received when the queue is full are dropped and counted in SimStats.DroppedPackets</summary>
         public static int UdpReceiveQueueCapacity = 512;
 
+        /// <summary>Size in bytes of the kernel receive buffer (SO_RCVBUF) of each simulator's UDP socket; 0 keeps the
+        /// operating system's default. Raise it when packets are lost while the process stalls; the OS may cap it
+        /// (on Linux at net.core.rmem_max)</summary>
+        public static int UdpSocketReceiveBuffer = 0;
+
         /// <summary>Timer interval in milliseconds between checks for stalled texture downloads</summary>
         public static float TexturePipelineRefreshInterval = 500.0f;
 
         /// <summary>Milliseconds to preserve cached simulator data when no client is connected</summary>
         public static int SimulatorPoolTimeout = 2 * 60 * 1000;
 
-        /// <summary>Minimum log level output to the console</summary>
-        public static LogLevel LogLevel = LogLevel.Debug;
+        /// <summary>Minimum log level output to the console. This is <see cref="ProcessSettings.LogLevel"/>.</summary>
+        public static LogLevel LogLevel
+        {
+            get => ProcessSettings.LogLevel;
+            set => ProcessSettings.LogLevel = value;
+        }
 
         #endregion
 

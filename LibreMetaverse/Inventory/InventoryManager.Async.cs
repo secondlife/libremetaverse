@@ -371,14 +371,38 @@ namespace LibreMetaverse
             return OSDParser.SerializeLLSDBinary(asset);
         }
 
+        /// <summary>
+        /// Upload the source of a script in the agent's inventory, to be compiled for LSL on the Mono or the older LSO2 runtime
+        /// </summary>
+        /// <param name="data">The source of the script</param>
+        /// <param name="itemID">The inventory item of the script</param>
+        /// <param name="mono">True to compile for Mono, otherwise for LSO2. To compile Lua, or for the Luau runtime,
+        /// pass a target</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <param name="progress">Optional upload progress reporter</param>
+        public Task<(bool uploadSuccess, string uploadStatus, bool compileSuccess, List<string>? compileMessages, UUID itemID, UUID assetID)> RequestUpdateScriptAgentInventoryAsync(
+            byte[] data, UUID itemID, bool mono, CancellationToken cancellationToken = default, IProgress<ProgressReport>? progress = null)
+        {
+            return RequestUpdateScriptAgentInventoryAsync(data, itemID, ScriptCompileTarget.FromMono(mono), cancellationToken, progress);
+        }
+
+        /// <summary>
+        /// Upload the source of a script in the agent's inventory, to be compiled for a target
+        /// </summary>
+        /// <param name="data">The source of the script</param>
+        /// <param name="itemID">The inventory item of the script</param>
+        /// <param name="target">What to compile for, one of the targets of <see cref="ScriptCompileTarget"/>. The source has to be
+        /// in the language of the target: Lua for <see cref="ScriptCompileTarget.Luau"/>, otherwise LSL</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <param name="progress">Optional upload progress reporter</param>
         public async Task<(bool uploadSuccess, string uploadStatus, bool compileSuccess, List<string>? compileMessages, UUID itemID, UUID assetID)> RequestUpdateScriptAgentInventoryAsync(
-            byte[] data, UUID itemID, ScriptTarget target = ScriptTarget.Mono, CancellationToken cancellationToken = default, IProgress<ProgressReport>? progress = null)
+            byte[] data, UUID itemID, string target, CancellationToken cancellationToken = default, IProgress<ProgressReport>? progress = null)
         {
             var cap = GetCapabilityURI("UpdateScriptAgent");
             if (cap == null)
                 throw new InvalidOperationException("UpdateScriptAgent capability is not currently available");
 
-            var request = new UpdateScriptAgentRequestMessage { ItemID = itemID, Target = ScriptTargetToString(target) };
+            var request = new UpdateScriptAgentRequestMessage { ItemID = itemID, Target = target };
             try
             {
                 var result = await PostCapAsync(cap, request.Serialize(), cancellationToken, progress).ConfigureAwait(false);
@@ -388,26 +412,61 @@ namespace LibreMetaverse
             catch (Exception ex) { return (false, ex.Message, false, null, UUID.Zero, UUID.Zero); }
         }
 
+        /// <summary>
+        /// Upload the source of a script in an object's inventory, to be compiled for LSL on the Mono or the older LSO2 runtime
+        /// </summary>
+        /// <param name="data">The source of the script</param>
+        /// <param name="itemID">The inventory item of the script</param>
+        /// <param name="taskID">The object the script is in</param>
+        /// <param name="mono">True to compile for Mono, otherwise for LSO2. To compile Lua, or for the Luau runtime,
+        /// pass a target</param>
+        /// <param name="running">Whether the script is to run once compiled</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <param name="progress">Optional upload progress reporter</param>
         public Task<(bool uploadSuccess, string uploadStatus, bool compileSuccess, List<string>? compileMessages, UUID itemID, UUID assetID)> RequestUpdateScriptTaskAsync(
-            byte[] data, UUID itemID, UUID taskID, ScriptTarget target, bool running, CancellationToken cancellationToken = default, IProgress<ProgressReport>? progress = null)
+            byte[] data, UUID itemID, UUID taskID, bool mono, bool running, CancellationToken cancellationToken = default, IProgress<ProgressReport>? progress = null)
+        {
+            return RequestUpdateScriptTaskAsync(data, itemID, taskID, ScriptCompileTarget.FromMono(mono), running, cancellationToken, progress);
+        }
+
+        /// <summary>
+        /// Upload the source of a script in an object's inventory, to be compiled for a target
+        /// </summary>
+        /// <param name="data">The source of the script</param>
+        /// <param name="itemID">The inventory item of the script</param>
+        /// <param name="taskID">The object the script is in</param>
+        /// <param name="target">What to compile for, one of the targets of <see cref="ScriptCompileTarget"/>. The source has to be
+        /// in the language of the target: Lua for <see cref="ScriptCompileTarget.Luau"/>, otherwise LSL</param>
+        /// <param name="running">Whether the script is to run once compiled</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <param name="progress">Optional upload progress reporter</param>
+        public Task<(bool uploadSuccess, string uploadStatus, bool compileSuccess, List<string>? compileMessages, UUID itemID, UUID assetID)> RequestUpdateScriptTaskAsync(
+            byte[] data, UUID itemID, UUID taskID, string target, bool running, CancellationToken cancellationToken = default, IProgress<ProgressReport>? progress = null)
             => RequestUpdateScriptTaskInternalAsync(data, itemID, taskID, target, running, null, cancellationToken, progress);
 
         /// <summary>
-        /// Updates a script in a task's inventory, associating it with an experience.
+        /// Upload the source of a script in an object's inventory, to be compiled for a target, associating it with an experience
         /// </summary>
+        /// <param name="data">The source of the script</param>
+        /// <param name="itemID">The inventory item of the script</param>
+        /// <param name="taskID">The object the script is in</param>
+        /// <param name="target">What to compile for, one of the targets of <see cref="ScriptCompileTarget"/></param>
+        /// <param name="running">Whether the script is to run once compiled</param>
         /// <param name="experienceID">Experience to associate with the script; use <see cref="UUID.Zero"/> for none</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <param name="progress">Optional upload progress reporter</param>
         public Task<(bool uploadSuccess, string uploadStatus, bool compileSuccess, List<string>? compileMessages, UUID itemID, UUID assetID)> RequestUpdateScriptTaskAsync(
-            byte[] data, UUID itemID, UUID taskID, ScriptTarget target, bool running, UUID experienceID, CancellationToken cancellationToken = default, IProgress<ProgressReport>? progress = null)
+            byte[] data, UUID itemID, UUID taskID, string target, bool running, UUID experienceID, CancellationToken cancellationToken = default, IProgress<ProgressReport>? progress = null)
             => RequestUpdateScriptTaskInternalAsync(data, itemID, taskID, target, running, experienceID, cancellationToken, progress);
 
         private async Task<(bool uploadSuccess, string uploadStatus, bool compileSuccess, List<string>? compileMessages, UUID itemID, UUID assetID)> RequestUpdateScriptTaskInternalAsync(
-            byte[] data, UUID itemID, UUID taskID, ScriptTarget target, bool running, UUID? experienceID, CancellationToken cancellationToken, IProgress<ProgressReport>? progress)
+            byte[] data, UUID itemID, UUID taskID, string target, bool running, UUID? experienceID, CancellationToken cancellationToken, IProgress<ProgressReport>? progress)
         {
             var cap = GetCapabilityURI("UpdateScriptTask");
             if (cap == null)
                 throw new InvalidOperationException("UpdateScriptTask capability is not currently available");
 
-            var msg = new UpdateScriptTaskUpdateMessage { ItemID = itemID, TaskID = taskID, ScriptRunning = running, Target = ScriptTargetToString(target), ExperienceID = experienceID };
+            var msg = new UpdateScriptTaskUpdateMessage { ItemID = itemID, TaskID = taskID, ScriptRunning = running, Target = target, ExperienceID = experienceID };
             try
             {
                 var result = await PostCapAsync(cap, msg.Serialize(), cancellationToken, progress).ConfigureAwait(false);
@@ -418,7 +477,7 @@ namespace LibreMetaverse
         }
 
         public async Task<(bool success, string result)> RequestCreateTaskScriptAsync(
-            UUID objectID, string name, string description, ScriptTarget target, ScriptLanguage language,
+            UUID objectID, string name, string description, string target, ScriptLanguage language,
             CancellationToken cancellationToken = default)
         {
             var cap = GetCapabilityURI("CreateTaskInventoryItem");
@@ -432,7 +491,7 @@ namespace LibreMetaverse
                 SubType = (int)language,
                 Name = name,
                 Description = description,
-                Vm = ScriptTargetToString(target),
+                Vm = target,
                 Enabled = true,
                 Permissions = new Permissions(
                     (uint)int.MaxValue,
@@ -784,6 +843,72 @@ namespace LibreMetaverse
         }
 
         /// <summary>
+        /// Creates a new script, notecard, or other inventory item directly inside a task
+        /// (object)'s inventory via the CreateTaskInventoryItem capability, without first
+        /// creating the item in agent inventory and copying it in. Mirrors
+        /// LLViewerObject::createInventoryItem / createInventoryItemCoro (llviewerobject.cpp):
+        /// POST {object_id, asset_type, inventory_type, sub_type, name, description,
+        /// permissions:{base,owner,everyone,group,next_owner}} to the capability. A successful
+        /// response only confirms the simulator accepted the request -- the reference viewer
+        /// itself gets the new item by re-requesting the task's inventory afterward, so callers
+        /// here should do the same via <see cref="GetTaskInventoryAsync"/> rather than expecting
+        /// the new item back from this call.
+        /// </summary>
+        /// <param name="objectID">UUID of the task (object) to create the item inside</param>
+        /// <param name="assetType">Asset type of the new item, e.g. <see cref="AssetType.LSLText"/> for a script</param>
+        /// <param name="inventoryType">Inventory type of the new item, e.g. <see cref="InventoryType.LSL"/> for a script</param>
+        /// <param name="subType">The low byte of the new item's flags; for scripts this selects the
+        /// language/VM (see <see cref="ScriptSubtype"/>), unused for other asset types</param>
+        /// <param name="name">Name of the new item</param>
+        /// <param name="description">Description of the new item</param>
+        /// <param name="permissions">Initial permissions for the new item</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <returns>True if the simulator accepted the request</returns>
+        public async Task<bool> CreateTaskInventoryItemAsync(UUID objectID, AssetType assetType, InventoryType inventoryType,
+            byte subType, string name, string description, Permissions permissions,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var cap = GetCapabilityURI("CreateTaskInventoryItem");
+            if (cap == null) { return false; }
+
+            var body = new OSDMap
+            {
+                ["object_id"] = OSD.FromUUID(objectID),
+                ["asset_type"] = OSD.FromInteger((int)assetType),
+                ["inventory_type"] = OSD.FromInteger((int)inventoryType),
+                ["sub_type"] = OSD.FromInteger(subType),
+                ["name"] = OSD.FromString(name ?? string.Empty),
+                ["description"] = OSD.FromString(description ?? string.Empty),
+                ["permissions"] = new OSDMap
+                {
+                    ["base"] = OSD.FromInteger((uint)permissions.BaseMask),
+                    ["owner"] = OSD.FromInteger((uint)permissions.OwnerMask),
+                    ["everyone"] = OSD.FromInteger((uint)permissions.EveryoneMask),
+                    ["group"] = OSD.FromInteger((uint)permissions.GroupMask),
+                    ["next_owner"] = OSD.FromInteger((uint)permissions.NextOwnerMask)
+                }
+            };
+
+            try
+            {
+                var result = await PostCapAsync(cap, body, cancellationToken).ConfigureAwait(false);
+                var success = result is OSDMap resultMap && resultMap["success"].AsBoolean();
+                if (!success)
+                {
+                    Logger.Warn($"CreateTaskInventoryItem failed for object {objectID}: {result}", Client);
+                }
+                return success;
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                Logger.Error($"Failed creating task inventory item in {objectID}", ex, Client);
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Uploads a thumbnail image for an inventory item, folder, or task-inventory item via the
         /// InventoryThumbnailUpload capability. Mirrors
         /// LLFloaterSimpleSnapshot::uploadImageUploadFile / post_thumbnail_image_coro
@@ -795,7 +920,10 @@ namespace LibreMetaverse
         /// task-inventory item, {category_id} for a local folder, or bare {item_id} for an agent
         /// inventory item. The caller is responsible for J2K-encoding the image data (LibreMetaverse
         /// has no rendering/snapshot pipeline of its own); per THUMBNAIL_SNAPSHOT_DIM_MAX/MIN in the
-        /// reference viewer the image should be between 64x64 and 256x256.
+        /// reference viewer the image should be between 64x64 and 256x256. On success, the target's
+        /// <see cref="InventoryBase.ThumbnailUUID"/> is also updated in the local <see cref="Store"/>,
+        /// if it is known there (agent inventory items/folders only -- task-inventory items are not
+        /// tracked in <see cref="Store"/>).
         /// </summary>
         /// <param name="inventoryID">UUID of the item or folder to set the thumbnail on</param>
         /// <param name="taskID">UUID of the task (object) the item lives in, or <see cref="UUID.Zero"/>
@@ -848,7 +976,12 @@ namespace LibreMetaverse
                     return null;
                 }
 
-                return resultMap["new_asset"].AsUUID();
+                var newAsset = resultMap["new_asset"].AsUUID();
+                if (Store != null && Store.Contains(inventoryID))
+                {
+                    Store[inventoryID].ThumbnailUUID = newAsset;
+                }
+                return newAsset;
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
@@ -1537,23 +1670,6 @@ namespace LibreMetaverse
             LSL = 0,
             Lua = 1
         }
-
-        public enum ScriptTarget
-        {
-            LSL2,
-            Mono,
-            Luau,
-            LSLLuau
-        }
-
-        private static string ScriptTargetToString(ScriptTarget target) => target switch
-        {
-            ScriptTarget.LSL2    => "lsl2",
-            ScriptTarget.Mono    => "mono",
-            ScriptTarget.Luau    => "luau",
-            ScriptTarget.LSLLuau => "lsl-luau",
-            _                    => throw new ArgumentOutOfRangeException(nameof(target), target, "Unknown script target")
-        };
     }
 }
 

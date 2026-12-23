@@ -87,7 +87,7 @@ namespace LibreMetaverse.Tests
             using (var z = new ComponentAce.Compression.Libs.zlib.ZOutputStream(ms, 9))
             {
                 z.Write(raw, 0, raw.Length);
-                z.finish();
+                z.Finish();
                 return ms.ToArray();
             }
         }
@@ -508,6 +508,26 @@ namespace LibreMetaverse.Tests
             Assert.That(TryDecodeGeometry(new OSDArray { SubMesh(positionDomain: Domain(-1f, 1f)) }, out _), Is.True);
             Assert.That(TryDecodeGeometry(new OSDArray { SubMesh(positionDomain: Domain(float.NaN, 1f)) }, out _), Is.False);
             Assert.That(TryDecodeGeometry(new OSDArray { SubMesh(positionDomain: Domain(-1f, float.PositiveInfinity)) }, out _), Is.False);
+        }
+
+        [Test]
+        public void Geometry_NonFiniteTextureDomain_DecodesWithFiniteCoordinates()
+        {
+            var subMesh = SubMesh();
+            subMesh["TexCoord0"] = OSD.FromBinary(U16s(1000, 2000, 3000, 4000, 5000, 6000));
+            subMesh["TexCoord0Domain"] = new OSDMap
+            {
+                ["Min"] = new OSDArray { float.NaN, float.NaN },
+                ["Max"] = new OSDArray { float.NaN, float.NaN }
+            };
+
+            Assert.That(TryDecodeGeometry(new OSDArray { subMesh }, out var mesh), Is.True);
+            Assert.That(mesh.Faces[0].Vertices.Count, Is.EqualTo(3));
+            foreach (var vertex in mesh.Faces[0].Vertices)
+            {
+                Assert.That(float.IsNaN(vertex.TexCoord.X) || float.IsInfinity(vertex.TexCoord.X), Is.False);
+                Assert.That(float.IsNaN(vertex.TexCoord.Y) || float.IsInfinity(vertex.TexCoord.Y), Is.False);
+            }
         }
 
         [Test]

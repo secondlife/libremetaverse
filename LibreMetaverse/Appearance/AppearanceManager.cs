@@ -42,60 +42,6 @@ namespace LibreMetaverse
     #region Enums
 
     /// <summary>
-    /// Index of TextureEntry slots for avatar appearances
-    /// </summary>
-    public enum AvatarTextureIndex
-    {
-        Unknown = -1,
-        HeadBodypaint = 0,
-        UpperShirt,
-        LowerPants,
-        EyesIris,
-        Hair,
-        UpperBodypaint,
-        LowerBodypaint,
-        LowerShoes,
-        HeadBaked,  // pre-composited
-        UpperBaked, // pre-composited
-        LowerBaked, // pre-composited
-        EyesBaked,  // pre-composited
-        LowerSocks,
-        UpperJacket,
-        LowerJacket,
-        UpperGloves,
-        UpperUndershirt,
-        LowerUnderpants,
-        Skirt,
-        SkirtBaked, // pre-composited
-        HairBaked,  // pre-composited
-        LowerAlpha,
-        UpperAlpha,
-        HeadAlpha,
-        EyesAlpha,
-        HairAlpha,
-        HeadTattoo,
-        UpperTattoo,
-        LowerTattoo,
-        HeadUniversalTattoo,
-        UpperUniversalTattoo,
-        LowerUniversalTattoo,
-        SkirtTattoo,
-        HairTattoo,
-        EyesTattoo,
-        LeftArmTattoo,
-        LeftLegTattoo,
-        Aux1Tattoo,
-        Aux2Tattoo,
-        Aux3Tattoo,
-        LeftArmBaked,   // pre-composited
-        LegLegBaked,    // pre-composited
-        Aux1Baked,  // pre-composited
-        Aux2Baked,  // pre-composited
-        Aux3Baked,  // pre-composited
-        NumberOfEntries
-    }
-
-    /// <summary>
     /// Bake layers for avatar appearance
     /// </summary>
     public enum BakeType
@@ -592,6 +538,12 @@ namespace LibreMetaverse
         private MultiValueDictionary<WearableType, WearableData> Wearables = new MultiValueDictionary<WearableType, WearableData>();
         /// <summary>A cache of attachments currently being worn</summary>
         private readonly ConcurrentDictionary<UUID, AttachmentPoint> Attachments = new ConcurrentDictionary<UUID, AttachmentPoint>();
+        /// <summary>Completed by <see cref="Objects_AttachmentUpdate"/> when a requested attachment's item ID
+        /// is seen on a primitive parented to us, for <see cref="WaitForAttachmentConfirmationAsync"/></summary>
+        private readonly ConcurrentDictionary<UUID, TaskCompletionSource<bool>> AttachmentConfirmations = new ConcurrentDictionary<UUID, TaskCompletionSource<bool>>();
+        /// <summary>Completed by <see cref="Objects_AttachmentKilled"/> when a requested detach's item ID
+        /// is seen on a primitive being killed, for <see cref="WaitForDetachConfirmationAsync"/></summary>
+        private readonly ConcurrentDictionary<UUID, TaskCompletionSource<bool>> DetachConfirmations = new ConcurrentDictionary<UUID, TaskCompletionSource<bool>>();
         /// <summary>A cache of textures currently being worn</summary>
         private TextureData[] Textures = new TextureData[(int)AvatarTextureIndex.NumberOfEntries];
         /// <summary>Incrementing serial number for AgentCachedTexture packets</summary>
@@ -730,6 +682,7 @@ namespace LibreMetaverse
 
             // Unsubscribe from events
             DisposalHelper.SafeAction(() => { if (Client?.Objects != null) Client.Objects.ObjectUpdate -= Objects_AttachmentUpdate; }, "Unsubscribe Objects.ObjectUpdate", (m,e) => { if (e != null) Logger.Warn(m + ": " + e.Message, e, Client); else Logger.Warn(m, Client); });
+            DisposalHelper.SafeAction(() => { if (Client?.Objects != null) Client.Objects.KillObject -= Objects_AttachmentKilled; }, "Unsubscribe Objects.KillObject", (m,e) => { if (e != null) Logger.Warn(m + ": " + e.Message, e, Client); else Logger.Warn(m, Client); });
             DisposalHelper.SafeAction(() => { if (Client?.Network != null) Client.Network.Disconnected -= Network_OnDisconnected; }, "Unsubscribe Network.Disconnected", (m,e) => { if (e != null) Logger.Warn(m + ": " + e.Message, e, Client); else Logger.Warn(m, Client); });
             DisposalHelper.SafeAction(() => { if (Client?.Network != null) Client.Network.SimChanged -= Network_OnSimChanged; }, "Unsubscribe Network.SimChanged", (m,e) => { if (e != null) Logger.Warn(m + ": " + e.Message, e, Client); else Logger.Warn(m, Client); });
             DisposalHelper.SafeAction(() => { if (Client?.Network?.CurrentSim?.Caps != null) Client.Network.CurrentSim.Caps.CapabilitiesReceived -= Simulator_OnCapabilitiesReceived; }, "Unsubscribe CapabilitiesReceived", (m,e) => { if (e != null) Logger.Warn(m + ": " + e.Message, e, Client); else Logger.Warn(m, Client); });
@@ -756,6 +709,7 @@ namespace LibreMetaverse
             Client.Network?.RegisterCallback(PacketType.RebakeAvatarTextures, RebakeAvatarTexturesHandler);
 
             if (Client.Objects != null) Client.Objects.ObjectUpdate += Objects_AttachmentUpdate;
+            if (Client.Objects != null) Client.Objects.KillObject += Objects_AttachmentKilled;
             Client.Network?.Disconnected += Network_OnDisconnected;
             Client.Network?.SimChanged += Network_OnSimChanged;
 
@@ -1083,9 +1037,16 @@ namespace LibreMetaverse
 
             lock (Wearables)
             {
+                var addedThisCall = new HashSet<UUID>();
+                var isFirst = true;
+
                 // Add the given wearables to the wearables collection
                 foreach (var wearableItem in wearables)
                 {
+                    // Like the viewer, only the first item of a batch replaces; the rest are added.
+                    var replaceThis = replace && isFirst;
+                    isFirst = false;
+
                     var wd = new WearableData
                     {
                         AssetID = wearableItem.AssetUUID,
@@ -1094,13 +1055,36 @@ namespace LibreMetaverse
                         WearableType = wearableItem.WearableType
                     };
 
-                    // Bodyparts (Shape, Skin, Eyes, Hair) and Physics must always replace - they cannot be layered
-                    if (replace || wearableItem.AssetType == AssetType.Bodypart || wearableItem.WearableType == WearableType.Physics)
+                    if (wearableItem.AssetType == AssetType.Bodypart || wearableItem.WearableType == WearableType.Physics)
                     {
-                        // Dump everything from the key
+                        // Bodyparts (Shape, Skin, Eyes, Hair) and Physics must always replace - they cannot be layered
                         Wearables.Remove(wearableItem.WearableType);
                     }
+                    else
+                    {
+                        Wearables.TryGetValue(wearableItem.WearableType, out var layers);
+                        if (layers != null && layers.Any(w => w.ItemID == wearableItem.UUID))
+                        {
+                            // Already worn
+                            continue;
+                        }
+
+                        // Like the viewer, make room by taking off the top layer of the type only, so wearing one
+                        // alpha doesn't take off every other alpha. The same happens when all layers are used up.
+                        // Items added earlier in this call stay on.
+                        var displaced = layers?.LastOrDefault(w => !addedThisCall.Contains(w.ItemID));
+                        var full = Wearables.SelectMany(e => e.Value).Count(w => w.AssetType == AssetType.Clothing) >= WEARABLE_COUNT_MAX;
+                        if (displaced != null && (replaceThis || full))
+                        {
+                            Wearables.Remove(wearableItem.WearableType, displaced);
+                        }
+                        else if (full)
+                        {
+                            continue;
+                        }
+                    }
                     Wearables.Add(wearableItem.WearableType, wd);
+                    addedThisCall.Add(wearableItem.UUID);
                 }
             }
 
@@ -1190,54 +1174,58 @@ namespace LibreMetaverse
         /// if you know what you're doing</param>
         public async Task ReplaceOutfitAsync(List<InventoryItem> wearableItems, bool safe)
         {
-            var wearables = wearableItems.OfType<InventoryWearable>().ToList();
-            var attachments = wearableItems.Where(item => item is InventoryAttachment || item is InventoryObject).ToList();
-
-            if (safe)
+            // An outfit change is interactive: it should not queue behind a bulk inventory or asset fetch.
+            using (CapsRateLimiter.PriorityScope())
             {
-                // If we don't already have the current agent wearables downloaded, updating to a
-                // new set of wearables that doesn't have all bodyparts can leave the avatar
-                // in an inconsistent state. If any bodypart entries are empty, we need to fetch the
-                // current wearables first
-                var needsCurrentWearables = false;
-                lock (Wearables)
+                var wearables = wearableItems.OfType<InventoryWearable>().ToList();
+                var attachments = wearableItems.Where(item => item is InventoryAttachment || item is InventoryObject).ToList();
+
+                if (safe)
                 {
-                    for (var i = 0; i < WEARABLE_COUNT; i++)
+                    // If we don't already have the current agent wearables downloaded, updating to a
+                    // new set of wearables that doesn't have all bodyparts can leave the avatar
+                    // in an inconsistent state. If any bodypart entries are empty, we need to fetch the
+                    // current wearables first
+                    var needsCurrentWearables = false;
+                    lock (Wearables)
                     {
-                        var wearableType = (WearableType)i;
-                        if (WearableTypeToAssetType(wearableType) == AssetType.Bodypart
-                            && !Wearables.ContainsKey(wearableType))
+                        for (var i = 0; i < WEARABLE_COUNT; i++)
                         {
-                            needsCurrentWearables = true;
-                            break;
+                            var wearableType = (WearableType)i;
+                            if (WearableTypeToAssetType(wearableType) == AssetType.Bodypart
+                                && !Wearables.ContainsKey(wearableType))
+                            {
+                                needsCurrentWearables = true;
+                                break;
+                            }
                         }
+                    }
+
+                    if (needsCurrentWearables && !await GatherAgentWearablesAsync().ConfigureAwait(false))
+                    {
+                        Logger.Error("Failed to fetch the current agent wearables, cannot safely replace outfit");
+                        return;
                     }
                 }
 
-                if (needsCurrentWearables && !await GatherAgentWearablesAsync().ConfigureAwait(false))
+                // Replace our local Wearables collection, send the packet(s) to update our
+                // attachments, tell sim what we are wearing now, and start the baking process
+                if (!safe)
                 {
-                    Logger.Error("Failed to fetch the current agent wearables, cannot safely replace outfit");
-                    return;
+                    SetAppearanceSerialNum++;
                 }
-            }
 
-            // Replace our local Wearables collection, send the packet(s) to update our
-            // attachments, tell sim what we are wearing now, and start the baking process
-            if (!safe)
-            {
-                SetAppearanceSerialNum++;
-            }
-
-            try
-            {
-                ReplaceOutfit(wearables);
-                AddAttachments(attachments, true, false);
-                SendAgentIsNowWearing();
-                DelayedRequestSetAppearance();
-            }
-            catch (AppearanceManagerException e)
-            {
-                Logger.Error(e.Message, Client);
+                try
+                {
+                    ReplaceOutfit(wearables);
+                    AddAttachments(attachments, true, false);
+                    SendAgentIsNowWearing();
+                    DelayedRequestSetAppearance();
+                }
+                catch (AppearanceManagerException e)
+                {
+                    Logger.Error(e.Message, Client);
+                }
             }
         }
 
@@ -1315,12 +1303,15 @@ namespace LibreMetaverse
         /// new list of items, false to add these items to the existing outfit</param>
         public async Task WearOutfitAsync(List<InventoryBase> wearables, bool replaceItems)
         {
-            var wearableItems = wearables.OfType<InventoryItem>().ToList();
+            using (CapsRateLimiter.PriorityScope())
+            {
+                var wearableItems = wearables.OfType<InventoryItem>().ToList();
 
-            if (replaceItems)
-                await ReplaceOutfitAsync(wearableItems).ConfigureAwait(false);
-            else
-                AddToOutfit(wearableItems);
+                if (replaceItems)
+                    await ReplaceOutfitAsync(wearableItems).ConfigureAwait(false);
+                else
+                    AddToOutfit(wearableItems);
+            }
         }
 
         #endregion Publics Methods
@@ -1409,6 +1400,89 @@ namespace LibreMetaverse
             }
 
             Client.Network.SendPacket(attachmentsPacket);
+        }
+
+        /// <summary>
+        /// Adds a list of attachments to our agent in as few packets as possible, each at an explicitly
+        /// given point rather than whatever point is stored on the item itself. Use this when the caller
+        /// (e.g. an RLV folder-based attach command) needs to override the item's own attach point.
+        /// </summary>
+        /// <remarks>
+        /// Matches the official viewer's LLAttachmentsMgr::requestAttachments: at most 4 ObjectData
+        /// blocks per RezMultipleAttachmentsFromInv packet (the message template documents this as a
+        /// hard limit, "1 to 4 of these per packet"), every packet of the same compound op shares one
+        /// CompoundMsgID and the same TotalObjects (the grand total across the whole op, not the count
+        /// in that packet), and at most 40 objects per call -- the official comment on that cap reads
+        /// "requesting many attachments at once causes frequent server-side failures".
+        /// </remarks>
+        /// <param name="attachments">Items to attach, with the point to attach each one to and whether to
+        /// replace any existing attachment already on that point</param>
+        /// <param name="removeExistingFirst">If true, tells the simulator to detach everything first</param>
+        public void AddAttachments(IReadOnlyList<(InventoryItem Item, AttachmentPoint Point, bool Replace)> attachments,
+            bool removeExistingFirst)
+        {
+            const int objectsPerPacket = 4;
+            const int maxObjectsPerCall = 40;
+
+            var objCount = attachments.Count;
+            if (objCount > maxObjectsPerCall)
+            {
+                Logger.Warn($"Requested {objCount} attachments in one call, exceeds limit of {maxObjectsPerCall}; truncating.", Client);
+                objCount = maxObjectsPerCall;
+            }
+
+            if (objCount == 0)
+            {
+                return;
+            }
+
+            if (removeExistingFirst)
+            {
+                Attachments.Clear();
+            }
+
+            var compoundMsgId = UUID.Random();
+
+            for (var offset = 0; offset < objCount; offset += objectsPerPacket)
+            {
+                var chunkSize = Math.Min(objectsPerPacket, objCount - offset);
+                var attachmentsPacket = new RezMultipleAttachmentsFromInvPacket
+                {
+                    AgentData =
+                    {
+                        AgentID = Client.Self.AgentID,
+                        SessionID = Client.Self.SessionID
+                    },
+                    HeaderData =
+                    {
+                        CompoundMsgID = compoundMsgId,
+                        FirstDetachAll = removeExistingFirst,
+                        TotalObjects = (byte)objCount
+                    },
+                    ObjectData = new RezMultipleAttachmentsFromInvPacket.ObjectDataBlock[chunkSize]
+                };
+
+                for (var i = 0; i < chunkSize; i++)
+                {
+                    var (item, point, replace) = attachments[offset + i];
+                    attachmentsPacket.ObjectData[i] = new RezMultipleAttachmentsFromInvPacket.ObjectDataBlock
+                    {
+                        AttachmentPt = replace ? (byte)point : (byte)(ATTACHMENT_ADD | (byte)point),
+                        EveryoneMask = (uint)item.Permissions.EveryoneMask,
+                        GroupMask = (uint)item.Permissions.GroupMask,
+                        ItemFlags = item.Flags,
+                        ItemID = item.ResolvedItemID,
+                        Name = Utils.StringToBytes(item.Name),
+                        Description = Utils.StringToBytes(item.Description),
+                        NextOwnerMask = (uint)item.Permissions.NextOwnerMask,
+                        OwnerID = item.OwnerID
+                    };
+
+                    Attachments.AddOrUpdate(item.ResolvedItemID, point, (id, p) => point);
+                }
+
+                Client.Network.SendPacket(attachmentsPacket);
+            }
         }
 
         /// <summary>
@@ -2636,6 +2710,107 @@ namespace LibreMetaverse
         }
 
         /// <summary>
+        /// What the outfit send has to change so that what's attached matches the Current Outfit folder
+        /// </summary>
+        internal sealed class OutfitDelta
+        {
+            internal OutfitDelta(List<RezMultipleAttachmentsFromInvPacket.ObjectDataBlock> toAttach, List<UUID> toDetach)
+            {
+                ToAttach = toAttach;
+                ToDetach = toDetach;
+            }
+
+            /// <summary>Objects the folder lists that aren't attached, one block per item, in folder order</summary>
+            internal List<RezMultipleAttachmentsFromInvPacket.ObjectDataBlock> ToAttach { get; }
+
+            /// <summary>Inventory item IDs of attached objects the folder doesn't list</summary>
+            internal List<UUID> ToDetach { get; }
+
+            /// <summary>True when what's attached already matches the folder</summary>
+            internal bool IsEmpty => ToAttach.Count == 0 && ToDetach.Count == 0;
+        }
+
+        /// <summary>
+        /// Compares the objects the Current Outfit folder lists with the objects attached to us, by inventory item ID,
+        /// the way the viewer does after a bake (LLAgentWearables::findAttachmentsAddRemoveInfo). An item that's worn
+        /// counts as worn on whatever point it's on; the blocks to attach keep their ATTACHMENT_ADD point, so several
+        /// objects on one point are added next to each other rather than replacing each other. The folder read lists a
+        /// link and its target, which resolve to the same item, so each item is attached once. Attachments without an
+        /// inventory item (temporary attachments) have nothing the folder could list and are never detached.
+        /// </summary>
+        /// <param name="wanted">A block for each object the folder lists, in folder order; an item may appear twice</param>
+        /// <param name="attachedItemIds">Inventory item IDs of the objects attached to us</param>
+        internal static OutfitDelta DiffOutfit(IEnumerable<RezMultipleAttachmentsFromInvPacket.ObjectDataBlock> wanted,
+            IEnumerable<UUID> attachedItemIds)
+        {
+            var attached = attachedItemIds.Where(id => id != UUID.Zero).Distinct().ToList();
+            var attachedSet = new HashSet<UUID>(attached);
+            var wantedIds = new HashSet<UUID>();
+            var toAttach = new List<RezMultipleAttachmentsFromInvPacket.ObjectDataBlock>();
+
+            foreach (var block in wanted)
+            {
+                if (wantedIds.Add(block.ItemID) && !attachedSet.Contains(block.ItemID))
+                    toAttach.Add(block);
+            }
+
+            return new OutfitDelta(toAttach, attached.Where(id => !wantedIds.Contains(id)).ToList());
+        }
+
+        /// <summary>
+        /// The outfit delta for the objects attached to us in the current simulator right now
+        /// </summary>
+        /// <param name="wanted">A block for each object the Current Outfit folder lists</param>
+        internal OutfitDelta ComputeOutfitDelta(IEnumerable<RezMultipleAttachmentsFromInvPacket.ObjectDataBlock> wanted)
+            => DiffOutfit(wanted, AttachedItemIdsInCurrentSim());
+
+        /// <summary>Inventory item IDs of the objects attached to our avatar in the current simulator</summary>
+        private List<UUID> AttachedItemIdsInCurrentSim()
+        {
+            var ids = new List<UUID>();
+            var sim = Client.Network.CurrentSim;
+            if (sim == null || Client.Self.LocalID == 0) return ids;
+
+            foreach (var prim in sim.ObjectsPrimitives.Values)
+            {
+                if (prim?.NameValues == null || !Client.Self.IsSelfIn(sim, prim.ParentID)) continue;
+                foreach (var nv in prim.NameValues)
+                {
+                    if (nv.Name == "AttachItemID" && UUID.TryParse(nv.Value?.ToString() ?? string.Empty, out var id))
+                        ids.Add(id);
+                }
+            }
+            return ids;
+        }
+
+        /// <summary>
+        /// The RezMultipleAttachmentsFromInv that adds <paramref name="toAttach"/> to what's worn, or null when there's
+        /// nothing to add. FirstDetachAll is never set: objects that shouldn't be worn are detached one by one, so a
+        /// partial send never takes off what's already right.
+        /// </summary>
+        internal RezMultipleAttachmentsFromInvPacket? MakeOutfitAttachPacket(
+            List<RezMultipleAttachmentsFromInvPacket.ObjectDataBlock> toAttach)
+        {
+            if (toAttach.Count == 0) return null;
+
+            return new RezMultipleAttachmentsFromInvPacket
+            {
+                AgentData =
+                {
+                    AgentID = Client.Self.AgentID,
+                    SessionID = Client.Self.SessionID
+                },
+                HeaderData =
+                {
+                    CompoundMsgID = UUID.Random(),
+                    FirstDetachAll = false,
+                    TotalObjects = (byte)toAttach.Count
+                },
+                ObjectData = toAttach.ToArray()
+            };
+        }
+
+        /// <summary>
         /// Async-first implementation to send the Current Outfit folder to the current simulator.
         /// </summary>
         /// <param name="cancellationToken">Cancellation token to cancel the operation</param>
@@ -2741,23 +2916,27 @@ namespace LibreMetaverse
                 }
             }
 
-            var attachmentsPacket = new RezMultipleAttachmentsFromInvPacket
+            var delta = ComputeOutfitDelta(blocks);
+            if (delta.IsEmpty)
             {
-                AgentData =
-                {
-                    AgentID = Client.Self.AgentID,
-                    SessionID = Client.Self.SessionID
-                },
-                HeaderData =
-                {
-                    CompoundMsgID = UUID.Random(),
-                    FirstDetachAll = true,
-                    TotalObjects = (byte)blocks.Count
-                },
-                ObjectData = blocks.ToArray()
-            };
+                // What's attached already matches the folder. Send nothing: an empty RezMultipleAttachmentsFromInv
+                // is at best noise, and with FirstDetachAll it would take the whole avatar's attachments off.
+                Logger.Debug("Outfit send: what's attached already matches the 'Current Outfit' folder", Client);
+                return;
+            }
 
-            Client.Network.SendPacket(attachmentsPacket);
+            Logger.Debug($"Outfit send: {delta.ToAttach.Count} to attach, {delta.ToDetach.Count} to detach", Client);
+
+            foreach (var itemId in delta.ToDetach)
+            {
+                Detach(itemId);
+            }
+
+            var attachmentsPacket = MakeOutfitAttachPacket(delta.ToAttach);
+            if (attachmentsPacket != null)
+            {
+                Client.Network.SendPacket(attachmentsPacket);
+            }
         }
 
         /// <summary>
@@ -3070,37 +3249,51 @@ namespace LibreMetaverse
 
     private void Network_OnSimChanged(object? sender, SimChangedEventArgs e)
     {
-        // Cancel any appearance workflow that was running for the previous sim.
-        // The new sim will trigger a fresh Simulator_OnCapabilitiesReceived and
-        // start a new appearance pass once capabilities are ready.
-        CancellationTokenSource? oldCts;
-        lock (_appearanceLock)
-        {
-            oldCts = AppearanceCts;
-            AppearanceCts = null;
-            AppearanceTask = null;
+        // Our baked appearance and attachments cross the border with us; the Second Life viewer neither
+        // rebakes nor re-sends the outfit on a crossing
+        bool keepAppearanceState = Client.Settings.Agent.FastRegionCrossing && Client.Self.IsCrossingRegion;
 
-            // Force a full server bake in the new region — the previous bake result
-            // belongs to the old region's appearance service.
-            ServerBakingDone = false;
-            // Reset COF version tracking so the new region's appearance service
-            // doesn't skip a request based on a stale version from the old region.
-            _lastUpdateRequestCOFVersion = -1;
-            _lastUpdateReceivedCOFVersion = -1;
-            // Invalidate the COF UUID cache so the next lookup re-confirms the folder
-            // against the inventory store (handles unlikely server-side COF reassignment).
-            _cachedCofUUID = null;
-            // Reset sent-outfit tracking: the new sim has never received our attachments.
-            _lastSentOutfitCOFVersion = -1;
+        if (keepAppearanceState)
+        {
+            Logger.Debug("Region crossing: keeping the appearance state", Client);
+        }
+        else
+        {
+            // Cancel any appearance workflow that was running for the previous sim.
+            // The new sim will trigger a fresh Simulator_OnCapabilitiesReceived and
+            // start a new appearance pass once capabilities are ready.
+            CancellationTokenSource? oldCts;
+            lock (_appearanceLock)
+            {
+                oldCts = AppearanceCts;
+                AppearanceCts = null;
+                AppearanceTask = null;
+
+                // Force a full server bake in the new region — the previous bake result
+                // belongs to the old region's appearance service.
+                ServerBakingDone = false;
+                // Reset COF version tracking so the new region's appearance service
+                // doesn't skip a request based on a stale version from the old region.
+                _lastUpdateRequestCOFVersion = -1;
+                _lastUpdateReceivedCOFVersion = -1;
+                // Invalidate the COF UUID cache so the next lookup re-confirms the folder
+                // against the inventory store (handles unlikely server-side COF reassignment).
+                _cachedCofUUID = null;
+                // Reset sent-outfit tracking: the new sim has never received our attachments.
+                _lastSentOutfitCOFVersion = -1;
+            }
+
+            // Cancel and dispose outside the lock so we don't hold the lock during disposal.
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); } catch { }
+                try { oldCts.Dispose(); } catch { }
+            }
         }
 
-        // Cancel and dispose outside the lock so we don't hold the lock during disposal.
-        if (oldCts != null)
-        {
-            try { oldCts.Cancel(); } catch { }
-            try { oldCts.Dispose(); } catch { }
-        }
-
+        // Always (re-)subscribe, fast crossing or not: SetSeedCaps only keeps the existing Caps
+        // object when the seed capability is unchanged. A fast crossing whose seed did change
+        // still gets a freshly built Caps that needs this to ever kick off an appearance pass.
         var cur = Client.Network.CurrentSim;
         if (cur?.Caps != null)
         {
@@ -3113,15 +3306,14 @@ namespace LibreMetaverse
         Primitive prim = e.Prim;
 
         if (Client.Self.LocalID == 0
-            || prim.ParentID != Client.Self.LocalID
+            || !Client.Self.IsSelfIn(e.Simulator, prim.ParentID)
             || prim.NameValues == null
-            || !prim.IsAttachment
-            || !e.IsNew)
+            || !prim.IsAttachment)
         {
             return;
         }
 
-        // Updates Attachment points as soon as the data arrives
+        UUID? inventoryID = null;
         for (int i = 0; i < prim.NameValues.Length; ++i)
         {
             if (prim.NameValues[i].Name != "AttachItemID")
@@ -3132,11 +3324,17 @@ namespace LibreMetaverse
                 try
                 {
                     var valueStr = prim.NameValues[i].Value?.ToString();
-                    if (!string.IsNullOrEmpty(valueStr) && UUID.TryParse(valueStr!, out var inventoryID))
+                    if (!string.IsNullOrEmpty(valueStr) && UUID.TryParse(valueStr!, out var parsedId))
                     {
-                        var attachPoint = prim.PrimData.AttachmentPoint;
-                        // Always add or update using the attachment point from the primitive
-                        Attachments.AddOrUpdate(inventoryID, attachPoint, (id, old) => attachPoint);
+                        inventoryID = parsedId;
+
+                        // Updates Attachment points as soon as the data arrives
+                        if (e.IsNew)
+                        {
+                            var attachPoint = prim.PrimData.AttachmentPoint;
+                            // Always add or update using the attachment point from the primitive
+                            Attachments.AddOrUpdate(parsedId, attachPoint, (id, old) => attachPoint);
+                        }
                     }
                     else
                     {
@@ -3150,6 +3348,167 @@ namespace LibreMetaverse
 
             break;
         }
+
+        // Signal anyone awaiting WaitForAttachmentConfirmationAsync for this item, regardless of whether
+        // this particular update was "new" -- a reattach of an already-resident object, or a duplicate
+        // update that arrives before IsNew is set, should still count as confirmation.
+        if (inventoryID.HasValue && AttachmentConfirmations.TryRemove(inventoryID.Value, out var tcs))
+        {
+            tcs.TrySetResult(true);
+        }
+    }
+
+    /// <summary>
+    /// Waits for confirmation that each of the given inventory items has actually arrived as an attachment
+    /// (an ObjectUpdate for an object parented to us, carrying that item's AttachItemID). Mirrors the real
+    /// viewer's LLAttachmentsMgr request-tracking/timeout: an attach request that never arrives is simply
+    /// forgotten rather than treated as an error, so the caller can avoid creating a COF link for something
+    /// that was never actually worn.
+    /// </summary>
+    /// <param name="itemIds">Inventory item IDs we just asked the simulator to attach</param>
+    /// <param name="timeout">How long to wait for each item before giving up on it</param>
+    /// <param name="cancellationToken"></param>
+    /// <returns>The subset of <paramref name="itemIds"/> that were confirmed before timing out</returns>
+    public async Task<HashSet<UUID>> WaitForAttachmentConfirmationAsync(IReadOnlyCollection<UUID> itemIds,
+        TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var confirmed = new HashSet<UUID>();
+        if (itemIds.Count == 0)
+        {
+            return confirmed;
+        }
+
+        var tcsByItem = new Dictionary<UUID, TaskCompletionSource<bool>>(itemIds.Count);
+        foreach (var itemId in itemIds)
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            AttachmentConfirmations[itemId] = tcs;
+            tcsByItem[itemId] = tcs;
+        }
+
+        try
+        {
+            var allConfirmed = Task.WhenAll(tcsByItem.Values.Select(t => t.Task));
+            var delay = Task.Delay(timeout, cancellationToken);
+            var finished = await Task.WhenAny(allConfirmed, delay).ConfigureAwait(false);
+
+            if (finished == delay && delay.IsCanceled)
+            {
+                // The caller's own token fired, not just our timeout; propagate rather than
+                // reporting a (possibly incomplete) confirmed set as if we'd finished normally.
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            foreach (var kvp in tcsByItem)
+            {
+                if (kvp.Value.Task.Status == TaskStatus.RanToCompletion)
+                {
+                    confirmed.Add(kvp.Key);
+                }
+            }
+        }
+        finally
+        {
+            foreach (var itemId in tcsByItem.Keys)
+            {
+                AttachmentConfirmations.TryRemove(itemId, out _);
+            }
+        }
+
+        return confirmed;
+    }
+
+    private void Objects_AttachmentKilled(object? sender, KillObjectEventArgs e)
+    {
+        // Look up the primitive before it's removed from ObjectsPrimitives -- KillObjectHandler notifies
+        // subscribers first, so its AttachItemID is still readable here.
+        if (!e.Simulator.ObjectsPrimitives.TryGetValue(e.ObjectLocalID, out var prim)
+            || prim.NameValues == null
+            || !prim.IsAttachment
+            || !Client.Self.IsSelfIn(e.Simulator, prim.ParentID))
+        {
+            return;
+        }
+
+        for (int i = 0; i < prim.NameValues.Length; ++i)
+        {
+            if (prim.NameValues[i].Name != "AttachItemID")
+            {
+                continue;
+            }
+
+            try
+            {
+                var valueStr = prim.NameValues[i].Value?.ToString();
+                if (!string.IsNullOrEmpty(valueStr) && UUID.TryParse(valueStr!, out var inventoryID)
+                    && DetachConfirmations.TryRemove(inventoryID, out var tcs))
+                {
+                    tcs.TrySetResult(true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug($"Objects_AttachmentKilled: failed parsing AttachItemID: {ex}", Client);
+            }
+
+            break;
+        }
+    }
+
+    /// <summary>
+    /// Waits for confirmation that each of the given inventory items has actually been detached (a
+    /// KillObject for a primitive parented to us, carrying that item's AttachItemID). Mirrors
+    /// WaitForAttachmentConfirmationAsync's forget-rather-than-error timeout behavior.
+    /// </summary>
+    /// <param name="itemIds">Inventory item IDs we just asked the simulator to detach</param>
+    /// <param name="timeout">How long to wait for each item before giving up on it</param>
+    /// <param name="cancellationToken"></param>
+    /// <returns>The subset of <paramref name="itemIds"/> that were confirmed before timing out</returns>
+    public async Task<HashSet<UUID>> WaitForDetachConfirmationAsync(IReadOnlyCollection<UUID> itemIds,
+        TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var confirmed = new HashSet<UUID>();
+        if (itemIds.Count == 0)
+        {
+            return confirmed;
+        }
+
+        var tcsByItem = new Dictionary<UUID, TaskCompletionSource<bool>>(itemIds.Count);
+        foreach (var itemId in itemIds)
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            DetachConfirmations[itemId] = tcs;
+            tcsByItem[itemId] = tcs;
+        }
+
+        try
+        {
+            var allConfirmed = Task.WhenAll(tcsByItem.Values.Select(t => t.Task));
+            var delay = Task.Delay(timeout, cancellationToken);
+            var finished = await Task.WhenAny(allConfirmed, delay).ConfigureAwait(false);
+
+            if (finished == delay && delay.IsCanceled)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            foreach (var kvp in tcsByItem)
+            {
+                if (kvp.Value.Task.Status == TaskStatus.RanToCompletion)
+                {
+                    confirmed.Add(kvp.Key);
+                }
+            }
+        }
+        finally
+        {
+            foreach (var itemId in tcsByItem.Keys)
+            {
+                DetachConfirmations.TryRemove(itemId, out _);
+            }
+        }
+
+        return confirmed;
     }
 
     private async void Simulator_OnCapabilitiesReceived(object? sender, CapabilitiesReceivedEventArgs e)
@@ -3282,9 +3641,9 @@ namespace LibreMetaverse
                         if (await UpdateAvatarAppearanceAsync(cancellationToken).ConfigureAwait(false))
                         {
                             ServerBakingDone = true;
-                            // Re-rez attachments in the new region after a successful server bake.
-                            // The SL viewer sends RezMultipleAttachmentsFromInv with FirstDetachAll=true
-                            // after every region crossing once the bake is confirmed.
+                            // Bring the attachments in line with the Current Outfit folder after a successful
+                            // server bake: like the SL viewer, attach only what's missing and detach only what
+                            // the folder doesn't list (see SendOutfitToCurrentSimulatorAsync).
                             // Guard: two appearance passes (AgentWearablesUpdate handler and
                             // Simulator_OnCapabilitiesReceived) can race here on teleport.
                             // _lastSentOutfitCOFVersion is reset to -1 in Network_OnSimChanged so

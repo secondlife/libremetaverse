@@ -37,97 +37,6 @@ using LibreMetaverse.Messages.Linden;
 
 namespace LibreMetaverse
 {
-    #region Enums
-
-    /// <summary>
-    /// Reason for submitting a request or report to the simulator
-    /// </summary>
-    public enum ReportType : uint
-    {
-        /// <summary>No report</summary>
-        None = 0,
-        /// <summary>Unknown report type</summary>
-        Unknown = 1,
-        /// <summary>Bug report</summary>
-        Bug = 2,
-        /// <summary>Complaint report</summary>
-        Complaint = 3,
-        /// <summary>Customer service report</summary>
-        CustomerServiceRequest = 4
-    }
-
-    /// <summary>
-    /// Bitflag field for ObjectUpdateCompressed data blocks, describing
-    /// which options are present for each object
-    /// </summary>
-    [Flags]
-    public enum CompressedFlags : uint
-    {
-        None = 0x00,
-        /// <summary>Unknown</summary>
-        ScratchPad = 0x01,
-        /// <summary>Whether the object has a TreeSpecies</summary>
-        Tree = 0x02,
-        /// <summary>Whether the object has floating text ala llSetText</summary>
-        HasText = 0x04,
-        /// <summary>Whether the object has an active particle system</summary>
-        HasParticles = 0x08,
-        /// <summary>Whether the object has sound attached to it</summary>
-        HasSound = 0x10,
-        /// <summary>Whether the object is attached to a root object or not</summary>
-        HasParent = 0x20,
-        /// <summary>Whether the object has texture animation settings</summary>
-        TextureAnimation = 0x40,
-        /// <summary>Whether the object has an angular velocity</summary>
-        HasAngularVelocity = 0x80,
-        /// <summary>Whether the object has a name value pairs string</summary>
-        HasNameValues = 0x100,
-        /// <summary>Whether the object has a Media URL set</summary>
-        MediaURL = 0x200,
-        /// <summary>Whether the object has, you guessed it, new particles</summary>
-        HasParticlesNew = 0x400
-    }
-
-    /// <summary>
-    /// Specific Flags for MultipleObjectUpdate requests
-    /// </summary>
-    [Flags]
-    public enum UpdateType : uint
-    {
-        /// <summary>None</summary>
-        None = 0x00,
-        /// <summary>Change position of prims</summary>
-        Position = 0x01,
-        /// <summary>Change rotation of prims</summary>
-        Rotation = 0x02,
-        /// <summary>Change size of prims</summary>
-        Scale = 0x04,
-        /// <summary>Perform operation on link set</summary>
-        Linked = 0x08,
-        /// <summary>Scale prims uniformly, same as selecting ctrl+shift in the
-        /// viewer. Used in conjunction with Scale</summary>
-        Uniform = 0x10
-    }
-
-    /// <summary>
-    /// Special values in PayPriceReply. If the price is not one of these
-    /// literal value of the price should be use
-    /// </summary>
-    public enum PayPriceType : int
-    {
-        /// <summary>
-        /// Indicates that this pay option should be hidden
-        /// </summary>
-        Hide = -1,
-
-        /// <summary>
-        /// Indicates that this pay option should have the default value
-        /// </summary>
-        Default = -2
-    }
-
-    #endregion Enums
-
     #region Structs
 
     /// <summary>
@@ -652,6 +561,15 @@ namespace LibreMetaverse
             Client.Network.RegisterEventCallback("ObjectPhysicsProperties", ObjectPhysicsPropertiesHandler);
             Client.Network.GenericStreamingMessage += GenericStreamingMessageHandler;
         }
+
+        /// <summary>
+        /// Per-region object-update cache, consulted on the region handshake and on <c>ObjectUpdateCached</c>
+        /// probes. Null (the default) reproduces today's behavior exactly: no caching, the handshake always
+        /// claims the cache is empty. The caller owns the provider's lifetime -- set this to an implementation
+        /// (for example <c>ObjectDiskCache</c> from the LibreMetaverse.Caching package) before connecting, and
+        /// dispose it yourself if it needs disposing.
+        /// </summary>
+        public Caching.IObjectCacheProvider? CacheProvider { get; set; }
 
         // IDisposable support
         private bool disposed = false;
@@ -1185,7 +1103,6 @@ namespace LibreMetaverse
              };
 
              Client.Network.SendPacket(grab, simulator);
-
 
             // Use async delay instead of blocking the thread; respect cancellation but always send degrab
             try
@@ -2377,18 +2294,6 @@ namespace LibreMetaverse
                 return new List<LegacyMaterial>();
             }
 
-            var array = new OSDArray();
-
-            foreach (var material in materials)
-            {
-                array.Add(material);
-            }
-
-            OSDMap request = new OSDMap(new Dictionary<string, OSD>
-            {
-                {"Zipped", Helpers.ZCompressOSD(array)}
-            });
-
             var uri = sim.Caps.CapabilityURI("RenderMaterials");
 
             if (uri == null)
@@ -2396,6 +2301,45 @@ namespace LibreMetaverse
                 Logger.Debug("RenderMaterials capability unavailable.", Client);
                 return new List<LegacyMaterial>();
             }
+
+            var materialList = materials as IList<UUID> ?? materials.ToList();
+            if (materialList.Count == 0) { return new List<LegacyMaterial>(); }
+
+            // The simulator caps how many material IDs it accepts in one RenderMaterials request
+            // (LLViewerRegion::getMaxMaterialsPerTransaction, 50 if the region hasn't advertised a
+            // limit) -- sending more than that in one POST risks silent truncation or rejection,
+            // so split into chunks of at most that size.
+            int maxPerRequest = sim.Features?.MaxMaterialsPerTransaction ?? 0;
+            if (maxPerRequest <= 0) { maxPerRequest = 50; }
+
+            var matsToReturn = new List<LegacyMaterial>();
+            for (int offset = 0; offset < materialList.Count; offset += maxPerRequest)
+            {
+                var batch = materialList.Skip(offset).Take(maxPerRequest).ToList();
+                matsToReturn.AddRange(await RequestMaterialsBatchAsync(uri, batch, cancellationToken).ConfigureAwait(false));
+            }
+
+            return matsToReturn;
+        }
+
+        /// <summary>Posts one RenderMaterials request for <paramref name="materials"/> (already
+        /// chunked to the region's own limit by the caller) and returns whatever the simulator
+        /// sends back.</summary>
+        private async Task<IEnumerable<LegacyMaterial>> RequestMaterialsBatchAsync(Uri uri, IList<UUID> materials, CancellationToken cancellationToken)
+        {
+            var array = new OSDArray();
+
+            // Material IDs go out as 16-byte binary, like the viewer's LLMaterialID::asLLSD(); the
+            // capability does not recognize them as LLSD UUIDs
+            foreach (var material in materials)
+            {
+                array.Add(OSD.FromBinary(material.GetBytes()));
+            }
+
+            OSDMap request = new OSDMap(new Dictionary<string, OSD>
+            {
+                {"Zipped", Helpers.ZCompressOSD(array)}
+            });
 
             List<LegacyMaterial> matsToReturn = new List<LegacyMaterial>();
 
@@ -2466,8 +2410,6 @@ namespace LibreMetaverse
             return matsToReturn;
         }
         #endregion
-
-
 
         #region Utility Functions
 
@@ -2574,13 +2516,12 @@ namespace LibreMetaverse
         /// <param name="oldSeatID">Local ID of the object the avatar was previously sitting on</param>
         protected void SetAvatarSittingOn(Simulator sim, Avatar av, uint localid, uint oldSeatID)
         {
-            if (Client.Network.CurrentSim == sim && av.LocalID == Client.Self.localID)
+            if (Client.Self.IsSelfIn(sim, av.LocalID))
             {
                 Client.Self.sittingOn = localid;
             }
 
             av.ParentID = localid;
-
 
             if (m_AvatarSitChanged != null && oldSeatID != localid)
             {
@@ -2597,7 +2538,6 @@ namespace LibreMetaverse
         {
             s.Stats.Dilation = dilation / 65535.0f;
         }
-
 
         /// <summary>
         /// Set the Shape data of an object
@@ -2669,7 +2609,6 @@ namespace LibreMetaverse
 
             Client.Network.SendPacket(matPacket, simulator);
         }
-
 
         #endregion Utility Functions
 

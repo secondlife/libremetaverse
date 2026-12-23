@@ -133,6 +133,7 @@ namespace LibreMetaverse.StructuredData
         /// 
         /// </summary>
         /// <param name="reader"></param>
+        /// <param name="depth">How deeply the element is nested in arrays and maps</param>
         /// <returns></returns>
         private static OSD DeserializeLLSDNotationElement(StringReader reader, int depth)
         {
@@ -350,6 +351,8 @@ namespace LibreMetaverse.StructuredData
                     throw new OSDException("Notation LLSD parsing: Unexpected end of array discovered.");
                 if ((char)character == arrayEndNotationMarker)
                     return osdArray;
+                if ((char)character != kommaNotationDelimiter)
+                    throw new OSDException("Notation LLSD parsing: Invalid delimiter in array.");
             }
 
             throw new OSDException("Notation LLSD parsing: Unexpected end of array discovered.");
@@ -388,6 +391,8 @@ namespace LibreMetaverse.StructuredData
                     throw new OSDException("Notation LLSD parsing: Unexpected end of map discovered.");
                 if ((char)character == mapEndNotationMarker)
                     return osdMap;
+                if ((char)character != kommaNotationDelimiter)
+                    throw new OSDException("Notation LLSD parsing: Invalid delimiter in map.");
             }
 
             throw new OSDException("Notation LLSD parsing: Unexpected end of map discovered.");

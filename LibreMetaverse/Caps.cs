@@ -65,6 +65,7 @@ namespace LibreMetaverse
 
         private readonly CancellationTokenSource _HttpCts = new CancellationTokenSource();
         private EventQueueClient? _EventQueueClient = null;
+        private readonly object _EventQueueLock = new object();
 
         /// <summary>Capabilities URI this system was initialized with</summary>
         public Uri SeedCapsURI => _SeedCapsURI;
@@ -93,7 +94,12 @@ namespace LibreMetaverse
             Logger.Info($"Caps system for {Simulator} is {(immediate ? "aborting" : "disconnecting")}", Simulator.Client);
 
             DisposalHelper.SafeCancelAndDispose(_HttpCts, (m, e) => { if (e != null) Logger.Debug(m, e); else Logger.Debug(m); });
-            _EventQueueClient?.Dispose();
+
+            // Read under the lock after the cancellation: a seed answer has either started its queue
+            // already, and it is disposed here, or will see the cancellation and start none
+            EventQueueClient? eventQueue;
+            lock (_EventQueueLock) { eventQueue = _EventQueueClient; }
+            eventQueue?.Dispose();
         }
 
         /// <summary>
@@ -174,6 +180,7 @@ namespace LibreMetaverse
             "FetchInventory2",
             "FetchInventoryDescendents2",
             "IncrementCOFVersion",
+            "CreateTaskInventoryItem",
             "RequestTaskInventory",
             "InterestList",
             "InventoryThumbnailUpload",
@@ -227,6 +234,7 @@ namespace LibreMetaverse
             "RequestTextureDownload",
             "ResourceCostSelected",
             "RetrieveNavMeshSrc",
+            "ScriptDefinitions",
             "SearchStatRequest",
             "SearchStatTracking",
             "SendPostcard",
@@ -236,6 +244,7 @@ namespace LibreMetaverse
             "SetDisplayName",
             "SimConsoleAsync",
             "SimulatorFeatures",
+            "SpatialVoiceModerationRequest",
             "StartGroupProposal",
             "TerrainNavMeshProperties",
             "TextureStats",
@@ -281,6 +290,43 @@ namespace LibreMetaverse
             }
         }
 
+        /// <summary>How many times the seed capability is asked for before the system gives up</summary>
+        private const int MaxSeedAttempts = 6;
+        private int _seedAttempts;
+
+        /// <summary>
+        /// Asks for the seed capability again after a pause that doubles each time. The retry used to be made at once, and
+        /// from inside the handler of the failure, so a seed that could not be reached made the handler call itself until the
+        /// stack was full.
+        /// </summary>
+        private void ScheduleSeedRetry()
+        {
+            // A failure that arrives after the system was disconnected is the cancellation, not a reason to ask again
+            if (_HttpCts.IsCancellationRequested) return;
+
+            int attempt = Interlocked.Increment(ref _seedAttempts);
+            if (attempt >= MaxSeedAttempts)
+            {
+                Logger.Error($"The seed capability could not be reached after {attempt} attempts, capability system is giving up");
+                return;
+            }
+
+            Logger.Info($"Trying the seed capability again (attempt {attempt + 1} of {MaxSeedAttempts})");
+            _ = RetrySeedRequestAsync(TimeSpan.FromSeconds(Math.Min(30, 1 << (attempt - 1))));
+        }
+
+        private async Task RetrySeedRequestAsync(TimeSpan delay)
+        {
+            try
+            {
+                await Task.Delay(delay, _HttpCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { return; }   // the caps system was disconnected
+            catch (ObjectDisposedException) { return; }
+
+            await MakeSeedRequestAsync().ConfigureAwait(false);
+        }
+
         private void SeedRequestCompleteHandler(HttpResponseMessage? response, byte[]? responseData, Exception? error)
         {
             if (error != null)
@@ -291,12 +337,8 @@ namespace LibreMetaverse
                 }
                 else
                 {
-                    Logger.Warn($"Seed capability returned {(response == null ? "no response" : response.StatusCode.ToString())}. Trying again.");
-                    // Retry the seed request after disposing/renewing the previous CTS to avoid using canceled token
-                    DisposalHelper.SafeCancelAndDispose(_HttpCts, (m, e) => { if (e != null) Logger.Debug(m, e); else Logger.Debug(m); });
-                    // Create a fresh CTS for retry
-                    // Note: _HttpCts is readonly, so we cannot reassign; instead, call MakeSeedRequest only if the original CTS hasn't been disposed.
-                    _ = MakeSeedRequestAsync();
+                    Logger.Warn($"Seed capability returned {(response == null ? "no response" : response.StatusCode.ToString())}.");
+                    ScheduleSeedRetry();
                 }
                 return;
             }
@@ -319,12 +361,24 @@ namespace LibreMetaverse
 
                     if (_Caps.TryGetValue("EventQueueGet", out var eventQueueGetCap))
                     {
-                        Logger.Trace($"Starting event queue for {Simulator}", Simulator.Client);
+                        lock (_EventQueueLock)
+                        {
+                            // The system may have been disconnected after this answer was read: a queue started
+                            // now would never be stopped
+                            if (_HttpCts.IsCancellationRequested)
+                            {
+                                Logger.Debug($"Not starting the event queue for {Simulator}: its capabilities were disconnected", Simulator.Client);
+                            }
+                            else
+                            {
+                                Logger.Trace($"Starting event queue for {Simulator}", Simulator.Client);
 
-                        _EventQueueClient = new EventQueueClient(eventQueueGetCap, Simulator);
-                        _EventQueueClient.OnConnected += EventQueueConnectedHandler;
-                        _EventQueueClient.OnEvent += EventQueueEventHandler;
-                        _EventQueueClient.Start();
+                                _EventQueueClient = new EventQueueClient(eventQueueGetCap, Simulator);
+                                _EventQueueClient.OnConnected += EventQueueConnectedHandler;
+                                _EventQueueClient.OnEvent += EventQueueEventHandler;
+                                _EventQueueClient.Start();
+                            }
+                        }
                     }
 
                     if (_Caps.TryGetValue("SimulatorFeatures", out var simFeaturesCap))

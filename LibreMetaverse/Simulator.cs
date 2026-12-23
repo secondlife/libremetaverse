@@ -38,124 +38,11 @@ using LibreMetaverse.Packets;
 
 namespace LibreMetaverse
 {
-    #region Enums
-
-    /// <summary>
-    /// Simulator (region) properties
-    /// </summary>
-    [Flags]
-    public enum RegionFlags : ulong
-    {
-        /// <summary>No flags set</summary>
-        None = 0,
-        /// <summary>Agents can take damage and be killed</summary>
-        AllowDamage = 1UL << 0,
-        /// <summary>Landmarks can be created here</summary>
-        AllowLandmark = 1UL << 1,
-        /// <summary>Home position can be set in this sim</summary>
-        AllowSetHome = 1UL << 2,
-        /// <summary>Home position is reset when an agent teleports away</summary>
-        ResetHomeOnTeleport = 1UL << 3,
-        /// <summary>Sun does not move</summary>
-        SunFixed = 1UL << 4,
-        /// <summary>Allows private parcels (ie. banlines)</summary>
-        AllowAccessOverride = 1UL << 5,
-        /// <summary>Disable heightmap alterations (agents can still plant foliage)</summary>
-        BlockTerraform = 1UL << 6,
-        /// <summary>Land cannot be released, sold, or purchased</summary>
-        BlockLandResell = 1UL << 7,
-        /// <summary>All content is wiped nightly</summary>
-        Sandbox = 1UL << 8,
-        /// <summary>Unknown: Related to the availability of an overview world map tile.(Think mainland images when zoomed out.)</summary>
-        NullLayer = 1UL << 9,
-        /// <summary>Unknown: Related to region debug flags. Possibly to skip processing of agent interaction with world. </summary>
-        SkipAgentAction = 1UL << 10,
-        /// <summary>Region does not update agent prim interest lists. Internal debugging option.</summary>
-        SkipUpdateInterestList = 1UL << 11,
-        /// <summary>No collision detection for non-agent objects</summary>
-        SkipCollisions = 1UL << 12,
-        /// <summary>No scripts are ran</summary>
-        SkipScripts = 1UL << 13,
-        /// <summary>All physics processing is turned off</summary>
-        SkipPhysics = 1UL << 14,
-        /// <summary>Region can be seen from other regions on world map. (Legacy world map option?) </summary>
-        ExternallyVisible = 1UL << 15,
-        /// <summary>Region can be seen from mainland on world map. (Legacy world map option?) </summary>
-        MainlandVisible = 1UL << 16,
-        /// <summary>Agents not explicitly on the access list can visit the region. </summary>
-        PublicAllowed = 1UL << 17,
-        /// <summary>Traffic calculations are not run across entire region, overrides parcel settings. </summary>
-        BlockDwell = 1UL << 18,
-        /// <summary>Flight is disabled (not currently enforced by the sim)</summary>
-        NoFly = 1UL << 19,
-        /// <summary>Allow direct (p2p) teleporting</summary>
-        AllowDirectTeleport = 1UL << 20,
-        /// <summary>Estate owner has temporarily disabled scripting</summary>
-        EstateSkipScripts = 1UL << 21,
-        /// <summary>Restricts the usage of the LSL llPushObject function, applies to whole region.</summary>
-        RestrictPushObject = 1UL << 22,
-        /// <summary>Deny agents with no payment info on file</summary>
-        DenyAnonymous = 1UL << 23,
-        /// <summary>Deny agents with payment info on file</summary>
-        DenyIdentified = 1UL << 24,
-        /// <summary>Deny agents who have made a monetary transaction</summary>
-        DenyTransacted = 1UL << 25,
-        /// <summary>Parcels within the region may be joined or divided by anyone, not just estate owners/managers. </summary>
-        AllowParcelChanges = 1UL << 26,
-        /// <summary>Abuse reports sent from within this region are sent to the estate owner defined email. </summary>
-        AbuseEmailToEstateOwner = 1UL << 27,
-        /// <summary>Region is Voice Enabled</summary>
-        AllowVoice = 1UL << 28,
-        /// <summary>Removes the ability from parcel owners to set their parcels to show in search.</summary>
-        BlockParcelSearch = 1UL << 29,
-        /// <summary>Deny agents who have not been age verified from entering the region.</summary>
-        DenyAgeUnverified = 1UL << 30,
-        /// <summary>Deny scripted agents from entering the region</summary>
-        DenyBots = 1UL << 31
-    }
-
-    /// <summary>
-    /// Region protocol flags
-    /// </summary>
-    [Flags]
-    public enum RegionProtocols : ulong
-    {
-        /// <summary>Nothing special</summary>
-        None = 0,
-        /// <summary>Region supports Server side Appearance</summary>
-        AgentAppearanceService = 1UL << 0,
-        /// <summary>Viewer supports Server side Appearance</summary>
-        SelfAppearanceSupport = 1UL << 2
-    }
-
-    /// <summary>
-    /// Access level for a simulator
-    /// </summary>
-    [Flags]
-    public enum SimAccess : byte
-    {
-        /// <summary>Unknown or invalid access level</summary>
-        Unknown = 0,
-        /// <summary>Trial accounts allowed</summary>
-        Trial = 7,
-        /// <summary>PG rating</summary>
-        PG = 13,
-        /// <summary>Mature rating</summary>
-        Mature = 21,
-        /// <summary>Adult rating</summary>
-        Adult = 42,
-        /// <summary>Simulator is offline</summary>
-        Down = 254,
-        /// <summary>Simulator does not exist</summary>
-        NonExistent = 255
-    }
-
-    #endregion Enums
     
     /// <summary>
     /// Simulator class encapsulates the idea of what Linden Lab calls a "Region" not a "Simulator", per se.
     /// </summary>
-    public class Simulator : UDPBase, IDisposable
+    public class Simulator : UDPBase, IDisposable, ILogContext
     {
         #region Structs
         /// <summary>
@@ -315,8 +202,8 @@ namespace LibreMetaverse
         #region Public Members        
 
         // Default legacy simulator/region size
-        public const uint DefaultRegionSizeX = 256;
-        public const uint DefaultRegionSizeY = 256;
+        public const uint DefaultRegionSizeX = RegionDefaults.SizeX;
+        public const uint DefaultRegionSizeY = RegionDefaults.SizeY;
 
         /// <summary>A public reference to the client that this Simulator object is attached to</summary>
         public GridClient Client;
@@ -477,6 +364,14 @@ namespace LibreMetaverse
         private readonly int _patchesX;
         private readonly int _patchesY;
 
+        /// <summary>Number of 16m terrain patches across this region's X axis. Only 16 for the
+        /// default 256m region size - use this (not a hardcoded 16) to index <see cref="Terrain"/>.</summary>
+        public int PatchesX => _patchesX;
+
+        /// <summary>Number of 16m terrain patches across this region's Y axis. Only 16 for the
+        /// default 256m region size - use this (not a hardcoded 16) to index <see cref="Terrain"/>.</summary>
+        public int PatchesY => _patchesY;
+
         /// <summary>
         /// Provides access to an internal thread-safe dictionary containing parcel
         /// information found in this simulator
@@ -555,7 +450,25 @@ namespace LibreMetaverse
         /// <summary>Indicates if UDP connection to the sim is fully established</summary>
         public bool HandshakeComplete => handshakeComplete;
 
+        /// <summary>
+        /// True for the duration of NetworkManager.Connect's "already connected" move-in branch
+        /// for this simulator - while a crossing, teleport or login is actively re-verifying and
+        /// adopting an existing circuit. ConnectAsync's own handshake-timeout cleanup checks this
+        /// (and whether this simulator is CurrentSim) before disconnecting, so a concurrent
+        /// move-in that just claimed this circuit is never torn out from under it.
+        /// </summary>
+        public bool IsBeingMovedInto => isBeingMovedInto;
+
         #endregion Properties
+
+        #region ILogContext
+
+        string? ILogContext.LogClientName => ((ILogContext?)Client)?.LogClientName;
+
+        /// <summary>The region's name, or its handle until the name is known</summary>
+        string? ILogContext.LogRegionName => !string.IsNullOrEmpty(Name) ? Name : Handle.ToString();
+
+        #endregion ILogContext
 
         #region Internal/Private Members
         /// <summary>Used internally to track sim disconnections</summary>
@@ -568,24 +481,22 @@ namespace LibreMetaverse
         internal bool connected;
         /// <summary>AvatarPositions key representing TrackAgent target</summary>
         internal UUID preyID = UUID.Zero;
-        /// <summary>Sequence numbers of packets we've received
-        /// (for duplicate checking)</summary>
-        internal IncomingPacketIDCollection PacketArchive;
-        /// <summary>Packets we sent out that need ACKs from the simulator</summary>
-        internal SortedDictionary<uint, NetworkManager.OutgoingPacket> NeedAck = new SortedDictionary<uint, NetworkManager.OutgoingPacket>();
-        /// <summary>Cached oldest unacked sequence number; updated inline to avoid per-ping enumeration.</summary>
-        private volatile uint _oldestUnackedCache = 0;
+        /// <summary>The reliable half of the UDP circuit: sequence numbers, acknowledgements, resends and duplicates</summary>
+        private readonly SimulatorCircuit _circuit;
+        /// <summary>The reliable half of the UDP circuit to this simulator</summary>
+        internal ReliableCircuit Circuit => _circuit;
         /// <summary>Sequence number for pause/resume</summary>
         internal int pauseSerial;
         /// <summary>Indicates if UDP connection to the sim is fully established</summary>
         internal bool handshakeComplete;
+        /// <summary>Set by NetworkManager.Connect for the duration of its move-in branch.
+        /// Hooked up to the property IsBeingMovedInto</summary>
+        internal volatile bool isBeingMovedInto;
 
         private readonly NetworkManager Network;
         private readonly Queue<long> InBytes;
         private readonly Queue<long> OutBytes;
 
-        // ACKs that are queued up to be sent to the simulator
-        private readonly ConcurrentQueue<uint> PendingAcks = new ConcurrentQueue<uint>();
         
         private CancellationTokenSource? _timerCts;
         private Task? _ackLoopTask;
@@ -697,7 +608,6 @@ namespace LibreMetaverse
         }
 
         internal bool _DownloadingParcelMap = false;
-
 
         private readonly ManualResetEventSlim GotUseCircuitCodeAck = new ManualResetEventSlim(false);
         
@@ -884,8 +794,8 @@ namespace LibreMetaverse
             Network = Client.Network;
             SizeX = sizeX;
             SizeY = sizeY;
-            PacketArchive = new IncomingPacketIDCollection(Settings.PacketArchiveSize);
             Stats = new SimStats();
+            _circuit = new SimulatorCircuit(this, address, () => (uint)Interlocked.Increment(ref Sequence), Settings.PacketArchiveSize);
             InBytes = new Queue<long>(Client.Settings.Packets.StatsQueueSize);
             OutBytes = new Queue<long>(Client.Settings.Packets.StatsQueueSize);
 
@@ -970,8 +880,24 @@ namespace LibreMetaverse
                 if (!signaled)
                 {
                     Logger.Warn($"Giving up waiting for RegionHandshake for {this}", Client);
-                    //Remove the simulator from the list, not useful if we haven't received the RegionHandshake
-                    Client.Network.RemoveSimulator(this);
+
+                    // A crossing, teleport or login may have adopted this exact circuit while we
+                    // were waiting (NetworkManager.Connect's "already connected" move-in branch)
+                    // and made it CurrentSim - closing it now would break that move. Leave it
+                    // connected; from that path's perspective it succeeded even though our own
+                    // wait here timed out.
+                    if (isBeingMovedInto || this == Client.Network.CurrentSim)
+                    {
+                        Logger.Info($"{this} became CurrentSim or is being moved into while waiting for RegionHandshake; leaving it connected", Client);
+                    }
+                    else
+                    {
+                        // Not useful if we haven't received the RegionHandshake and nothing else
+                        // has adopted this circuit in the meantime
+                        Client.Network.RemoveSimulator(this);
+                        Disconnect(false);
+                        return false;
+                    }
                 }
 
                 // Start periodic background tasks for ACKs, stats and pings
@@ -1064,6 +990,14 @@ namespace LibreMetaverse
             {
                 if (Caps._SeedCapsURI == seedcaps && !changedSim) return;
 
+                // Moving in to a neighbor we already have a child agent in: its caps and event queue are
+                // already running for the same seed (the Second Life viewer ignores a duplicate seed)
+                if (Caps._SeedCapsURI == seedcaps && Client.Settings.Agent.FastRegionCrossing && Client.Self.IsCrossingRegion)
+                {
+                    Logger.Debug($"Seed capability for {Name} is unchanged; keeping its capabilities", Client);
+                    return;
+                }
+
                 Logger.Warn("Unexpected change of seed capability", Client);
                 Caps.Disconnect(true);
                 Caps = null;
@@ -1090,14 +1024,21 @@ namespace LibreMetaverse
             if (!connected) return;
 
             connected = false;
+
+            // Log how long each step takes, to tell which one it is should a disconnect not finish
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            void Step(string what) => Logger.Debug($"Disconnecting {this}: {what} ({stopwatch.ElapsedMilliseconds} ms)", Client);
+
             // Stop background timer tasks
             StopTimerTasks();
+            Step("timer tasks stopped");
 
             // Kill the current CAPS system
             if (Caps != null)
             {
                 Caps.Disconnect(true);
                 Caps = null;
+                Step("capabilities closed");
             }
 
             if (sendCloseCircuit)
@@ -1112,6 +1053,7 @@ namespace LibreMetaverse
                     buf.DataLength = data.Length;
 
                     AsyncBeginSend(buf);
+                    Step("CloseCircuit sent");
                 }
                 else
                 {
@@ -1122,10 +1064,12 @@ namespace LibreMetaverse
             if (Client.Settings.Parcel.PoolParcelData || Client.Settings.World.CachePrimitives)
             {
                 SimulatorDataPool.SimulatorRelease(this);
+                Step("simulator data released");
             }
 
             // Shut the socket communication down
             Stop();
+            Step("socket closed");
         }
 
         /// <summary>
@@ -1199,192 +1143,17 @@ namespace LibreMetaverse
         /// Sends a packet
         /// </summary>
         /// <param name="packet">Packet to be sent</param>
-        public void SendPacket(Packet packet)
-        {
-            // DEBUG: This can go away after we are sure nothing in the library is trying to do this
-            if (packet.Header.AppendedAcks || (packet.Header.AckList != null && packet.Header.AckList.Length > 0))
-                Logger.Error("Attempting to send packet " + packet.Type + " with ACKs appended before serialization");
+        public void SendPacket(Packet packet) => _circuit.SendPacket(packet);
 
-            if (packet.HasVariableBlocks)
-            {
-                byte[][] datas;
-                try { datas = packet.ToBytesMultiple(); }
-                catch (NullReferenceException)
-                {
-                    Logger.Error("Failed to serialize " + packet.Type + " packet to one or more payloads due to a missing block or field. StackTrace: " +
-                        Environment.StackTrace);
-                    return;
-                }
-                int packetCount = datas.Length;
-
-                if (packetCount > 1)
-                    Logger.Debug("Split " + packet.Type + " packet into " + packetCount + " packets");
-
-                for (int i = 0; i < packetCount; i++)
-                {
-                    byte[] data = datas[i];
-                    SendPacketData(data, data.Length, packet.Type, packet.Header.Zerocoded);
-                }
-            }
-            else if (packet.UsesBufferPooling)
-            {
-                int size = 0;
-                byte[] data = packet.ToBytes(ArrayPoolByteBufferPool.Shared, ref size);
-                try
-                {
-                    SendPacketData(data, size, packet.Type, packet.Header.Zerocoded);
-                }
-                finally
-                {
-                    ArrayPoolByteBufferPool.Shared.ReturnBytes(data);
-                }
-            }
-            else
-            {
-                byte[] data = packet.ToBytes();
-                SendPacketData(data, data.Length, packet.Type, packet.Header.Zerocoded);
-            }
-        }
-
-        public void SendPacketData(byte[] data, int dataLength, PacketType type, bool doZerocode)
-        {
-            if (remoteEndPoint == null)
-            {
-                Logger.Error("Cannot send packet: remote endpoint is not set", Client);
-                return;
-            }
-
-            UDPPacketBuffer buffer = new UDPPacketBuffer(remoteEndPoint, Packet.MTU);
-
-            // Zerocode if needed
-            if (doZerocode)
-            {
-                try
-                {
-                    dataLength = Helpers.ZeroEncode(data, dataLength, buffer.Data);
-                }
-                catch (IndexOutOfRangeException)
-                {
-                    // The packet grew larger than Packet.MTU bytes while zerocoding.
-                    // Remove the MSG_ZEROCODED flag and send the unencoded data
-                    // instead
-                    data[0] = (byte)(data[0] & ~Helpers.MSG_ZEROCODED);
-                    buffer.CopyFrom(data, dataLength);
-                }
-            }
-            else
-            {
-                buffer.CopyFrom(data, dataLength);
-            }
-            buffer.DataLength = dataLength;
-
-            #region Queue or Send
-
-            NetworkManager.OutgoingPacket outgoingPacket = new NetworkManager.OutgoingPacket(this, buffer, type);
-
-            // Send ACK and logout packets directly, everything else goes through the queue
-            if (!Client.Settings.Packets.ThrottleOutgoing ||
-                type == PacketType.PacketAck ||
-                type == PacketType.LogoutRequest)
-            {
-                SendPacketFinal(outgoingPacket);
-            }
-            else
-            {
-                Network.EnqueueOutgoing(outgoingPacket);
-            }
-
-            #endregion Queue or Send
-
-            #region Stats Tracking
-            if (Client.Settings.Packets.TrackUtilization)
-            {
-                Client.Stats.Update(type.ToString(), LibreMetaverse.Stats.Type.Packet, dataLength, 0);
-            }
-            #endregion
-        }
+        public void SendPacketData(byte[] data, int dataLength, PacketType type, bool doZerocode) =>
+            _circuit.SendPacketData(data, dataLength, type, doZerocode);
 
         internal void SendPacketFinal(NetworkManager.OutgoingPacket outgoingPacket)
         {
             using (Logger.BeginClientScope(Client))
             using (Logger.BeginRegionScope(this))
             {
-                UDPPacketBuffer buffer = outgoingPacket.Buffer;
-                byte flags = buffer.Data[0];
-                bool isResend = (flags & Helpers.MSG_RESENT) != 0;
-                bool isReliable = (flags & Helpers.MSG_RELIABLE) != 0;
-
-                // Keep track of when this packet was sent out (right now)
-                outgoingPacket.TickCount = Environment.TickCount;
-
-                #region ACK Appending
-
-                int dataLength = buffer.DataLength;
-
-                // Keep appending ACKs until there is no room left in the packet or there are
-                // no more ACKs to append
-                uint ackCount = 0;
-                uint ack;
-                while (dataLength + 5 < Packet.MTU && PendingAcks.TryDequeue(out ack))
-                {
-                    Utils.UIntToBytesBig(ack, buffer.Data, dataLength);
-                    dataLength += 4;
-                    ++ackCount;
-                }
-
-                if (ackCount > 0)
-                {
-                    // Set the last byte of the packet equal to the number of appended ACKs
-                    buffer.Data[dataLength++] = (byte)ackCount;
-                    // Set the appended ACKs flag on this packet
-                    buffer.Data[0] |= Helpers.MSG_APPENDED_ACKS;
-                }
-
-                buffer.DataLength = dataLength;
-
-                #endregion ACK Appending
-
-                if (!isResend)
-                {
-                    // Not a resend, assign a new sequence number
-                    uint sequenceNumber = (uint)Interlocked.Increment(ref Sequence);
-                    Utils.UIntToBytesBig(sequenceNumber, buffer.Data, 1);
-                    outgoingPacket.SequenceNumber = sequenceNumber;
-
-                    if (isReliable)
-                    {
-                        // Add this packet to the list of ACK responses we are waiting on from the server
-                        lock (NeedAck)
-                        {
-                            NeedAck[sequenceNumber] = outgoingPacket;
-                            if (NeedAck.Count == 1)
-                                _oldestUnackedCache = sequenceNumber;
-                        }
-                    }
-                }
-
-                // Put the UDP payload on the wire
-                AsyncBeginSend(buffer);
-            }
-        }
-
-        /// <summary>
-        /// Remove a sequence number from NeedAck and update the cached oldest-unacked value.
-        /// Must be called while holding lock(NeedAck).
-        /// </summary>
-        private void NeedAckRemove(uint sequenceNumber)
-        {
-            NeedAck.Remove(sequenceNumber);
-            if (NeedAck.Count == 0)
-            {
-                _oldestUnackedCache = 0;
-            }
-            else if (sequenceNumber == _oldestUnackedCache)
-            {
-                // The oldest packet was just acked; find the new oldest by reading the first key.
-                using var en = NeedAck.Keys.GetEnumerator();
-                en.MoveNext();
-                _oldestUnackedCache = en.Current;
+                _circuit.SendFinal(outgoingPacket);
             }
         }
 
@@ -1393,13 +1162,14 @@ namespace LibreMetaverse
         /// </summary>
         public void SendPing()
         {
-            // Use cached value to avoid allocating an enumerator on every ping.
+            uint oldestUnacked = _circuit.OldestUnacked;
             StartPingCheckPacket ping = new StartPingCheckPacket
             {
                 PingID =
                 {
                     PingID = (byte)Stats.GetAndIncrementLastPingID(),
-                    OldestUnacked = _oldestUnackedCache
+                    // With nothing unacknowledged the viewer sends the number of the last packet it sent
+                    OldestUnacked = oldestUnacked != 0 ? oldestUnacked : (uint)Sequence
                 },
                 Header = {Reliable = false}
             };
@@ -1465,13 +1235,17 @@ namespace LibreMetaverse
             return !(lhs == rhs);
         }
 
+        protected override IPAddress BindAddress => Settings.BindAddress;
+
+        protected override int ReceiveQueueCapacity => Settings.UdpReceiveQueueCapacity;
+
+        protected override int SocketReceiveBufferSize => Settings.UdpSocketReceiveBuffer;
+
         protected override void PacketReceived(UDPPacketBuffer buffer)
         {
             using (Logger.BeginClientScope(Client))
             using (Logger.BeginRegionScope(this))
             {
-                Packet? packet = null;
-
                 // Check if this packet came from the server we expected it to come from
                 if (remoteEndPoint == null || !remoteEndPoint.Address.Equals(((IPEndPoint)buffer.RemoteEndPoint).Address))
                 {
@@ -1482,111 +1256,9 @@ namespace LibreMetaverse
                 // Update the disconnect flag so this sim doesn't time out
                 DisconnectCandidate = false;
 
-                #region Packet Decoding
-
-                int packetEnd = buffer.DataLength - 1;
-
-                bool isZerocoded = (buffer.Data[0] & Helpers.MSG_ZEROCODED) != 0;
-                byte[]? zeroBuffer = isZerocoded ? ArrayPool<byte>.Shared.Rent(8192) : null;
-                try
-                {
-                    packet = Packet.BuildPacket(buffer.Data, ref packetEnd, zeroBuffer);
-                }
-                catch (MalformedDataException ex)
-                {
-                    // Anyone who can send us UDP can cause this, so keep what is logged for each one short
-                    int dumpLen = Math.Min(buffer.DataLength, 64);
-                    Logger.Error($"Malformed data, cannot parse {buffer.DataLength} byte packet: {ex.Message}\n" +
-                                 $"First {dumpLen} bytes: {Utils.BytesToHexString(buffer.Data, dumpLen, null)}");
-                }
-                finally
-                {
-                    if (zeroBuffer != null) ArrayPool<byte>.Shared.Return(zeroBuffer);
-                }
-
-                // Fail-safe check
-                if (packet == null)
-                {
-                    Logger.Warn("Couldn't build a message from the incoming data", Client);
-                    return;
-                }
-
-                Stats.AddRecvBytes(buffer.DataLength);
-                Stats.IncrementRecvPackets();
-
-                #endregion Packet Decoding
-
-                if (packet.Header.Resent)
-                    Stats.IncrementReceivedResends();
-
-                #region ACK Receiving
-
-                // Handle appended ACKs
-                if (packet.Header.AppendedAcks && packet.Header.AckList != null)
-                {
-                    lock (NeedAck)
-                    {
-                        foreach (var t in packet.Header.AckList)
-                        {
-                            if (NeedAck.ContainsKey(t) && NeedAck[t].Type == PacketType.UseCircuitCode)
-                            {
-                                GotUseCircuitCodeAck.Set();
-                            }
-                            NeedAckRemove(t);
-                        }
-                    }
-                }
-
-                // Handle PacketAck packets
-                if (packet.Type == PacketType.PacketAck)
-                {
-                    PacketAckPacket ackPacket = (PacketAckPacket)packet;
-
-                    lock (NeedAck)
-                    {
-                        foreach (var t in ackPacket.Packets)
-                        {
-                            if (NeedAck.ContainsKey(t.ID) && NeedAck[t.ID].Type == PacketType.UseCircuitCode)
-                            {
-                                GotUseCircuitCodeAck.Set();
-                            }
-                            NeedAckRemove(t.ID);
-                        }
-                    }
-                }
-
-                #endregion ACK Receiving
-
-                if (packet.Header.Reliable)
-                {
-                    #region ACK Sending
-
-                    // Add this packet to the list of ACKs that need to be sent out
-                    var sequence = packet.Header.Sequence;
-                    PendingAcks.Enqueue(sequence);
-
-                    // Send out ACKs if we have a lot of them
-                    if (PendingAcks.Count >= Client.Settings.Packets.MaxPendingAcks)
-                        SendAcks();
-
-                    #endregion ACK Sending
-
-                    // Check the archive of received packet IDs to see whether we already received this packet
-                    if (!PacketArchive.TryEnqueue(packet.Header.Sequence))
-                    {
-                        if (packet.Header.Resent)
-                            Logger.Debug(
-                                $"Received a resend of already processed packet #{packet.Header.Sequence}, type: {packet.Type} from {Name}");
-                        else
-                            Logger.Warn(
-                                $"Received a duplicate (not marked as resend) of packet #{packet.Header.Sequence}, type: {packet.Type} for {Client.Self.Name} from {Name}");
-
-                        // Avoid firing a callback twice for the same packet
-                        return;
-                    }
-                }
-
-                #region Inbox Insertion
+                // Decode it, take the acknowledgements out of it, acknowledge it and drop it if it is a duplicate
+                Packet? packet = _circuit.Receive(buffer);
+                if (packet == null) return;
 
                 var incomingPacket = new NetworkManager.IncomingPacket
                 {
@@ -1596,17 +1268,13 @@ namespace LibreMetaverse
 
                 Network.EnqueueIncoming(incomingPacket);
 
-                #endregion Inbox Insertion
-
-                #region Stats Tracking
                 if (Client.Settings.Packets.TrackUtilization)
                 {
                     Client.Stats.Update(packet.Type.ToString(), LibreMetaverse.Stats.Type.Packet, 0, packet.Length);
                 }
-                #endregion
             }
         }
-        
+
         protected override void PacketSent(UDPPacketBuffer buffer, int bytesSent)
         {
             // Stats tracking
@@ -1618,97 +1286,78 @@ namespace LibreMetaverse
 
         protected override void OnPacketDropped() => Stats.IncrementDroppedPackets();
 
-
         /// <summary>
         /// Sends out pending acknowledgments
         /// </summary>
         /// <returns>Number of ACKs sent</returns>
-        internal int SendAcks()
-        {
-            int ackCount = 0;
-
-            if (PendingAcks.TryDequeue(out var ack))
-            {
-                List<PacketAckPacket.PacketsBlock> blocks = new List<PacketAckPacket.PacketsBlock>();
-                PacketAckPacket.PacketsBlock block = new PacketAckPacket.PacketsBlock {ID = ack};
-                blocks.Add(block);
-
-                while (PendingAcks.TryDequeue(out ack))
-                {
-                    block = new PacketAckPacket.PacketsBlock {ID = ack};
-                    blocks.Add(block);
-                }
-
-                PacketAckPacket packet = new PacketAckPacket
-                {
-                    Header = {Reliable = false},
-                    Packets = blocks.ToArray()
-                };
-
-                ackCount = blocks.Count;
-                SendPacket(packet);
-            }
-
-            return ackCount;
-        }
+        internal int SendAcks() => _circuit.SendAcks();
 
         /// <summary>
         /// Resend unacknowledged packets
         /// </summary>
-        private void ResendUnacked()
-        {
-            NetworkManager.OutgoingPacket[] array;
-
-            lock (NeedAck)
-            {
-                if (NeedAck.Count <= 0) return;
-                
-                // Create a temporary copy of the outgoing packets array to iterate over
-                array = new NetworkManager.OutgoingPacket[NeedAck.Count];
-                NeedAck.Values.CopyTo(array, 0);
-            }
-
-            int now = Environment.TickCount;
-
-            // Resend packets
-            foreach (NetworkManager.OutgoingPacket outgoing in array)
-            {
-                if (outgoing.TickCount == 0 || now - outgoing.TickCount <= Client.Settings.Timing.ResendTimeout) continue;
-
-                if (outgoing.ResendCount < Client.Settings.Packets.MaxResendCount)
-                {
-                    if (Client.Settings.Logging.LogResends)
-                    {
-                        Logger.Debug($"Resending {outgoing.Type} packet #{outgoing.SequenceNumber}, {now - outgoing.TickCount}ms have passed", Client);
-                    }
-
-                    // The TickCount will be set to the current time when the packet
-                    // is actually sent out again
-                    outgoing.TickCount = 0;
-
-                    // Set the resent flag
-                    outgoing.Buffer.Data[0] = (byte)(outgoing.Buffer.Data[0] | Helpers.MSG_RESENT);
-
-                    // Stats tracking
-                    Interlocked.Increment(ref outgoing.ResendCount);
-                    Stats.IncrementResentPackets();
-
-                    SendPacketFinal(outgoing);
-                }
-                else
-                {
-                    Logger.Debug($"Dropping packet #{outgoing.SequenceNumber} after {outgoing.ResendCount} failed attempts");
-
-                    lock (NeedAck) NeedAckRemove(outgoing.SequenceNumber);
-                }
-            }
-        }
+        internal void ResendUnacked() => _circuit.ResendUnacked();
 
         private void AckTimer_Elapsed(object obj)
         {
             // This method is retained for compatibility with existing code paths.
             SendAcks();
             ResendUnacked();
+        }
+
+        /// <summary>
+        /// The circuit of this simulator, with the client's settings and statistics behind it
+        /// </summary>
+        private sealed class SimulatorCircuit : ReliableCircuit
+        {
+            private readonly Simulator _sim;
+
+            public SimulatorCircuit(Simulator sim, IPEndPoint remote, Func<uint> nextSequence, int archiveSize)
+                : base(remote, sim.AsyncBeginSend, nextSequence, archiveSize, sim)
+            {
+                _sim = sim;
+            }
+
+            protected override int ResendTimeout => _sim.Client.Settings.Timing.ResendTimeout;
+            protected override int MaxResendCount => _sim.Client.Settings.Packets.MaxResendCount;
+            protected override int MaxPendingAcks => _sim.Client.Settings.Packets.MaxPendingAcks;
+            protected override bool LogResends => _sim.Client.Settings.Logging.LogResends;
+
+            protected override OutgoingDatagram CreateDatagram(UDPPacketBuffer buffer, PacketType type) =>
+                new NetworkManager.OutgoingPacket(_sim, buffer, type);
+
+            protected override bool TryQueue(OutgoingDatagram datagram)
+            {
+                // Everything but acks and logout goes through the queue, when the client's outgoing packets are throttled
+                if (!_sim.Client.Settings.Packets.ThrottleOutgoing) return false;
+
+                _sim.Network.EnqueueOutgoing((NetworkManager.OutgoingPacket)datagram);
+                return true;
+            }
+
+            protected override void OnPacketPrepared(PacketType type, int dataLength)
+            {
+                if (_sim.Client.Settings.Packets.TrackUtilization)
+                {
+                    _sim.Client.Stats.Update(type.ToString(), LibreMetaverse.Stats.Type.Packet, dataLength, 0);
+                }
+            }
+
+            protected override void OnDatagramReceived(int bytes, Packet packet)
+            {
+                _sim.Stats.AddRecvBytes(bytes);
+                _sim.Stats.IncrementRecvPackets();
+
+                if (packet.Header.Resent)
+                    _sim.Stats.IncrementReceivedResends();
+            }
+
+            protected override void OnResent(OutgoingDatagram datagram) => _sim.Stats.IncrementResentPackets();
+
+            protected override void OnAcknowledged(OutgoingDatagram datagram)
+            {
+                if (datagram.Type == PacketType.UseCircuitCode)
+                    _sim.GotUseCircuitCodeAck.Set();
+            }
         }
 
         private void StatsTimer_Elapsed(object? obj)
@@ -1739,43 +1388,6 @@ namespace LibreMetaverse
         {
             SendPing();
             Stats.IncrementSentPings();
-        }
-    }
-
-    public sealed class IncomingPacketIDCollection
-    {
-        private readonly uint[] _items;
-        private readonly HashSet<uint> hashSet;
-        private int first;
-        private int next;
-        private readonly int capacity;
-
-        public IncomingPacketIDCollection(int capacity)
-        {
-            this.capacity = capacity;
-            _items = new uint[capacity];
-            hashSet = new HashSet<uint>();
-        }
-
-        public bool TryEnqueue(uint ack)
-        {
-            lock (hashSet)
-            {
-                if (hashSet.Add(ack))
-                {
-                    _items[next] = ack;
-                    next = (next + 1) % capacity;
-                    if (next == first)
-                    {
-                        hashSet.Remove(_items[first]);
-                        first = (first + 1) % capacity;
-                    }
-
-                    return true;
-                }
-            }
-
-            return false;
         }
     }
 

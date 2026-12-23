@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>LibreMetaverse.ModelFormats</AssemblyName>
+    <PackageId>LibreMetaverse.ModelFormats</PackageId>
+    <Description>3D model format importers for LibreMetaverse. Loads Collada (.dae), glTF 2.0 (.gltf, .glb) and Wavefront OBJ (.obj) models into the ModelPrim structures used for Second Life mesh upload, behind a common IModelLoader interface. Also exports decoded meshes, including rigged ones, as glTF.</Description>
+    <RootNamespace>LibreMetaverse.ImportExport</RootNamespace>
+    <OutputType>Library</OutputType>
+    <TargetFrameworks>netstandard2.1;net481;net8.0;net9.0;net10.0</TargetFrameworks>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <NoWarn>$(NoWarn);CS0419;CS1591;CS1574</NoWarn>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <OutputPath>..\bin\</OutputPath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <DefineConstants>TRACE;DEBUG</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
+    <DefineConstants>TRACE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LibreMetaverse.Tests" />
+    <InternalsVisibleTo Include="LibreMetaverse.ModelFormats.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="CoreJ2K" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\LibreMetaverse.Assets\LibreMetaverse.Assets.csproj" />
+    <ProjectReference Include="..\LibreMetaverse.Types\LibreMetaverse.Types.csproj" />
+  </ItemGroup>
+</Project>
