@@ -38,123 +38,6 @@ using LibreMetaverse.Messages.Linden;
 
 namespace LibreMetaverse
 {
-    #region Enums
-
-    public enum EstateAssetType : int
-    {
-        None = -1,
-        Covenant = 0
-    }
-
-    /// <summary>
-    /// 
-    /// </summary>
-    public enum StatusCode
-    {
-        /// <summary>OK</summary>
-        OK = 0,
-        /// <summary>Transfer completed</summary>
-        Done = 1,
-        /// <summary></summary>
-        Skip = 2,
-        /// <summary></summary>
-        Abort = 3,
-        /// <summary>Unknown error occurred</summary>
-        Error = -1,
-        /// <summary>Equivalent to a 404 error</summary>
-        UnknownSource = -2,
-        /// <summary>Client does not have permission for that resource</summary>
-        InsufficientPermissions = -3,
-        /// <summary>Unknown status</summary>
-        Unknown = -4
-    }
-
-    /// <summary>
-    /// 
-    /// </summary>
-    public enum ChannelType : int
-    {
-        /// <summary></summary>
-        Unknown = 0,
-        /// <summary>Unknown</summary>
-        Misc = 1,
-        /// <summary>Virtually all asset transfers use this channel</summary>
-        Asset = 2
-    }
-
-    /// <summary>
-    /// 
-    /// </summary>
-    public enum SourceType : int
-    {
-        /// <summary></summary>
-        Unknown = 0,
-        /// <summary>Asset from the asset server</summary>
-        Asset = 2,
-        /// <summary>Inventory item</summary>
-        SimInventoryItem = 3,
-        /// <summary>Estate asset, such as an estate covenant</summary>
-        SimEstate = 4
-    }
-
-    /// <summary>
-    /// 
-    /// </summary>
-    public enum TargetType : int
-    {
-        /// <summary></summary>
-        Unknown = 0,
-        /// <summary></summary>
-        File = 1,
-        /// <summary></summary>
-        VFile = 2
-    }
-
-    /// <summary>
-    /// When requesting image download, type of the image requested
-    /// </summary>
-    public enum ImageType : byte
-    {
-        /// <summary>Normal in-world object texture</summary>
-        Normal = 0,
-        /// <summary>Avatar texture</summary>
-        Baked = 1,
-        /// <summary>Server baked avatar texture</summary>
-        ServerBaked = 2
-    }
-
-    /// <summary>
-    /// Image file format
-    /// </summary>
-    public enum ImageCodec : byte
-    {
-        Invalid = 0,
-        RGB = 1,
-        J2C = 2,
-        BMP = 3,
-        TGA = 4,
-        JPEG = 5,
-        DXT = 6,
-        PNG = 7
-    }
-
-    public enum TransferError : int
-    {
-        None = 0,
-        Failed = -1,
-        AssetNotFound = -3,
-        AssetNotFoundInDatabase = -4,
-        InsufficientPermissions = -5,
-        EOF = -39,
-        CannotOpenFile = -42,
-        FileNotFound = -43,
-        FileIsEmpty = -44,
-        TCPTimeout = -23016,
-        CircuitGone = -23017
-    }
-
-    #endregion Enums
-
     #region Transfer Classes
 
     /// <summary>
@@ -279,14 +162,13 @@ namespace LibreMetaverse
             Priority = priority;
             DiscardLevel = discardLevel;
         }
-
     }
     #endregion Transfer Classes
 
     /// <summary>
     /// 
     /// </summary>
-    public class AssetManager
+    public class AssetManager : IDisposable
     {
         /// <summary>Number of milliseconds to wait for a transfer header packet if out of order data was received</summary>
         private const int TRANSFER_HEADER_TIMEOUT = 1000 * 15;
@@ -426,7 +308,7 @@ namespace LibreMetaverse
         #endregion Events
 
         /// <summary>Texture download cache</summary>
-        public AssetCache Cache;
+        public Caching.IAssetCacheProvider Cache;
 
         private readonly TexturePipeline Texture;
 
@@ -470,7 +352,55 @@ namespace LibreMetaverse
 
             // Simulator is responding to a request to download a file
             Client.Network.RegisterCallback(PacketType.InitiateDownload, InitiateDownloadPacketHandler);
+        }
 
+        private bool _disposed;
+
+        /// <summary>
+        /// Unregisters packet callbacks and disposes <see cref="HttpDownloads"/> and <see cref="Cache"/>
+        /// (if the assigned cache implements <see cref="IDisposable"/>).
+        /// </summary>
+        protected virtual void Dispose(bool disposing)
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            if (!disposing) return;
+
+            try
+            {
+                Client.Network.UnregisterCallback(PacketType.TransferInfo, TransferInfoHandler);
+                Client.Network.UnregisterCallback(PacketType.TransferPacket, TransferPacketHandler);
+                Client.Network.UnregisterCallback(PacketType.RequestXfer, RequestXferHandler);
+                Client.Network.UnregisterCallback(PacketType.ConfirmXferPacket, ConfirmXferPacketHandler);
+                Client.Network.UnregisterCallback(PacketType.AssetUploadComplete, AssetUploadCompleteHandler);
+                Client.Network.UnregisterCallback(PacketType.SendXferPacket, SendXferPacketHandler);
+                Client.Network.UnregisterCallback(PacketType.AbortXfer, AbortXferHandler);
+                Client.Network.UnregisterCallback(PacketType.InitiateDownload, InitiateDownloadPacketHandler);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Exception while disposing AssetManager: " + ex.Message, ex, Client);
+            }
+
+            // Texture (TexturePipeline) already unregisters its own callbacks and cancels its
+            // download loop on Network.Disconnected, which GridClient.Dispose() triggers before
+            // this runs - nothing to do for it here.
+
+            DisposalHelper.SafeDispose(HttpDownloads, nameof(HttpDownloads));
+
+            if (Cache is IDisposable cacheDisposable)
+                DisposalHelper.SafeDispose(cacheDisposable, nameof(Cache));
+        }
+
+        /// <summary>
+        /// Unregisters network callbacks and disposes <see cref="HttpDownloads"/> and <see cref="Cache"/>
+        /// (if disposable). Called automatically by <see cref="GridClient.Dispose()"/>.
+        /// </summary>
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
         }
 
         // TODO: Probably somewhere else is a more useful place to keep this.
@@ -618,7 +548,6 @@ namespace LibreMetaverse
             {
                 RequestAssetUDP(assetID, itemID, taskID, transfer, callback);
             }
-
         }
 
         /// <summary>
@@ -691,7 +620,6 @@ namespace LibreMetaverse
         private void RequestAssetUDP(UUID assetID, UUID itemID, UUID taskID, 
             AssetDownload transfer, AssetReceivedCallback? callback, CancellationToken cancellationToken = default)
         {
-
             // Add this transfer to the dictionary
             Transfers[transfer.ID] = transfer;
 
@@ -821,8 +749,9 @@ namespace LibreMetaverse
                 Callback = callback
             };
 
-            // Check asset cache first
-            if (callback != null && Cache.HasAsset(assetID))
+            // Check asset cache first. A null asset ID means the simulator didn't tell us the real one
+            // (Second Life does this for some inventory items), so there is nothing to look up under it.
+            if (callback != null && assetID != UUID.Zero && Cache.HasAsset(assetID))
             {
                 if (Cache.TryGetCachedAssetBytes(assetID, out var data) && data != null)
                 {
@@ -853,7 +782,6 @@ namespace LibreMetaverse
             {
                 RequestInventoryAssetUDP(assetID, itemID, taskID, ownerID, transfer, callback);
             }
-
             
         }
 
@@ -1847,8 +1775,12 @@ namespace LibreMetaverse
                 {
                     Logger.DebugLog($"Transfer for asset {download.AssetID} completed", Client);
 
-                    // Cache successful asset download
-                    await Cache.SaveAssetToCacheAsync(download.AssetID, download.AssetData).ConfigureAwait(false);
+                    // Cache successful asset download, unless the simulator withheld its ID: every such
+                    // inventory item would otherwise share one cache entry under UUID.Zero
+                    if (download.AssetID != UUID.Zero)
+                    {
+                        await Cache.SaveAssetToCacheAsync(download.AssetID, download.AssetData).ConfigureAwait(false);
+                    }
 
                     if (download.Callback != null)
                     {

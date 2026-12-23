@@ -25,6 +25,7 @@
  */
 
 using System;
+using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
@@ -102,6 +103,10 @@ namespace LibreMetaverse
             public string FailureMessage = string.Empty;
             public Exception? LastException;
             public bool HasRestoredOldSim;
+            // The simulator whose AgentMovementComplete was handled before the state reached
+            // WaitingForComplete. Network.Connect is synchronous, and the new simulator's packet
+            // can be handled before it returns. Taken with Interlocked so it is acted on once.
+            public Simulator? EarlyMovementComplete;
             // Cancelled when this crossing is superseded or the state machine should abort
             public readonly CancellationTokenSource WorkCts = new CancellationTokenSource();
         }
@@ -109,6 +114,17 @@ namespace LibreMetaverse
         // _currentCrossing is read from monitoring methods without the semaphore — volatile ensures
         // they always see the latest reference without a torn read.
         private volatile CrossingInfo? _currentCrossing;
+
+        /// <summary>True from a crossing notification until the crossing completes or fails</summary>
+        internal bool IsCrossingRegion
+        {
+            get
+            {
+                var state = _currentCrossing?.State;
+                return state == CrossingState.PreparingCross || state == CrossingState.Connecting
+                    || state == CrossingState.Recovering || state == CrossingState.WaitingForComplete;
+            }
+        }
         // Single semaphore protects all mutations of _currentCrossing and its State field.
         // Not held across awaits — acquired briefly, released before any async work begins.
         private readonly SemaphoreSlim _stateLock = new SemaphoreSlim(1, 1);
@@ -124,7 +140,7 @@ namespace LibreMetaverse
 
         private bool BeginRegionCrossing(Simulator? oldSim, ulong regionHandle, IPEndPoint endPoint,
             Uri seedCap, Vector3 position, Vector3 lookAt,
-            uint regionSizeX = Simulator.DefaultRegionSizeX, uint regionSizeY = Simulator.DefaultRegionSizeY)
+            uint regionSizeX = RegionDefaults.SizeX, uint regionSizeY = RegionDefaults.SizeY)
         {
             if (endPoint == null || seedCap == null)
             {
@@ -298,7 +314,7 @@ namespace LibreMetaverse
                         crossing.OldSimulator.AgentMovementComplete = false;
 
                     Logger.Info($"Successfully connected to new region: {newSim.Name}", Client);
-                    return await TransitionCrossingStateAsync(CrossingState.WaitingForComplete, token).ConfigureAwait(false);
+                    return await EnterWaitingForCompleteAsync(crossing, newSim, token).ConfigureAwait(false);
                 }
 
                 crossing.FailureReason = CrossingFailureReason.ConnectionFailed;
@@ -384,12 +400,35 @@ namespace LibreMetaverse
             var duration = Client.UtcNow - crossing.StartTime;
             Logger.Info($"Region crossing completed successfully in {duration.TotalSeconds:F2} seconds", Client);
 
+            if (crossing.OldSimulator != null && crossing.OldSimulator != crossing.NewSimulator)
+                ForgetSelfIn(crossing.OldSimulator);
+
             if (m_RegionCrossed != null)
                 OnRegionCrossed(new RegionCrossedEventArgs(crossing.OldSimulator, crossing.NewSimulator));
 
             crossing.State = CrossingState.Idle;
             Logger.Debug($"Crossing cleanup: Old sim {crossing.OldSimulator?.Name ?? "null"}, New sim {crossing.NewSimulator?.Name ?? "null"}", Client);
             return true;
+        }
+
+        /// <summary>
+        /// Drop our avatar, and everything attached to it, from a region we have left. With
+        /// <see cref="AgentSettings.MultipleSims"/> that region stays connected as a neighbor, and its kill for
+        /// our avatar usually arrives while it is still the current region, where (rightly) it is not
+        /// applied to our own avatar. Without this, a copy of us stays in its object lists.
+        /// </summary>
+        internal void ForgetSelfIn(Simulator simulator)
+        {
+            if (simulator == Client.Network.CurrentSim) return;
+
+            var ids = simulator.ObjectsAvatars
+                .Where(kv => kv.Value != null && kv.Value.ID == AgentID)
+                .Select(kv => kv.Key)
+                .ToList();
+            if (ids.Count == 0) return;
+
+            Client.Objects.RemoveKilledObjects(simulator, ids);
+            Logger.Debug($"Region crossing: dropped our avatar from {simulator.Name} ({ids.Count} entr{(ids.Count == 1 ? "y" : "ies")})", Client);
         }
 
         private bool OnCrossingFailed(CrossingInfo crossing)
@@ -424,10 +463,39 @@ namespace LibreMetaverse
             return false;
         }
 
+        // Moves to WaitingForComplete, then completes at once if the new simulator's
+        // AgentMovementComplete already arrived while the connection was being made.
+        private async Task<bool> EnterWaitingForCompleteAsync(CrossingInfo crossing, Simulator newSim, CancellationToken token)
+        {
+            if (!await TransitionCrossingStateAsync(CrossingState.WaitingForComplete, token).ConfigureAwait(false))
+                return false;
+
+            if (Interlocked.CompareExchange(ref crossing.EarlyMovementComplete, null, newSim) != newSim)
+                return true;
+
+            Logger.Debug($"MovementComplete for new simulator {newSim.Name} arrived while connecting", Client);
+            return await TransitionCrossingStateAsync(CrossingState.Completed, token).ConfigureAwait(false);
+        }
+
         private void NotifyMovementComplete(Simulator simulator)
         {
             var crossing = _currentCrossing;
-            if (crossing == null || crossing.State != CrossingState.WaitingForComplete) return;
+            if (crossing == null) return;
+
+            if (crossing.State is CrossingState.PreparingCross or CrossingState.Connecting)
+            {
+                // Too early to act on: NewSimulator is not set yet. Record it for
+                // EnterWaitingForCompleteAsync. If the state advanced between the check above
+                // and this write, that method has already looked, so take it back and handle
+                // it here instead.
+                Volatile.Write(ref crossing.EarlyMovementComplete, simulator);
+                if (crossing.State != CrossingState.WaitingForComplete) return;
+                if (Interlocked.CompareExchange(ref crossing.EarlyMovementComplete, null, simulator) != simulator) return;
+            }
+            else if (crossing.State != CrossingState.WaitingForComplete)
+            {
+                return;
+            }
 
             LogCrossingFaults(Task.Run(async () =>
             {

@@ -40,46 +40,6 @@ using System.Threading.Tasks;
 
 namespace LibreMetaverse
 {
-    /// <summary>Describes tasks returned in LandStatReply</summary>
-    public class EstateTask
-    {
-        public Vector3 Position;
-        public float Score;
-        public float MonoScore;
-        public UUID TaskID;
-        public uint TaskLocalID;
-        public string TaskName = string.Empty;
-        public string OwnerName = string.Empty;
-    }
-
-    /// <summary>Weekday flags for a weekly region restart schedule, matching the reference viewer's
-    /// day-letter scheme (llfloaterregionrestartschedule.cpp CHECKBOX_PREFIXES: s,m,t,w,r,f,a).</summary>
-    [Flags]
-    public enum RegionRestartDays
-    {
-        None = 0,
-        Sunday = 1 << 0,
-        Monday = 1 << 1,
-        Tuesday = 1 << 2,
-        Wednesday = 1 << 3,
-        Thursday = 1 << 4,
-        Friday = 1 << 5,
-        Saturday = 1 << 6,
-        All = Sunday | Monday | Tuesday | Wednesday | Thursday | Friday | Saturday
-    }
-
-    /// <summary>A region's automatic restart schedule, as returned/set by the RegionSchedule capability.</summary>
-    public class RegionRestartSchedule
-    {
-        /// <summary>True for a daily restart; false for a weekly schedule on specific <see cref="Days"/>.</summary>
-        public bool IsDaily { get; set; }
-        /// <summary>Days of the week the region restarts on. Only meaningful when <see cref="IsDaily"/>
-        /// is false; an empty set with IsDaily false clears/disables the schedule.</summary>
-        public RegionRestartDays Days { get; set; }
-        /// <summary>Time of day the restart occurs, relative to midnight UTC.</summary>
-        public TimeSpan Time { get; set; }
-    }
-
     /// <summary>
     /// Estate level administration and utilities
     /// </summary>
@@ -256,7 +216,6 @@ namespace LibreMetaverse
             remove { lock (m_TopScriptsReply_Lock) { m_TopScriptsReply -= value; } }
         }
 
-
         /// <summary>The event subscribers. null if no subscribers</summary>
         private EventHandler<EstateUsersReplyEventArgs>? m_EstateUsersReply;
 
@@ -278,7 +237,6 @@ namespace LibreMetaverse
             add { lock (m_EstateUsersReply_Lock) { m_EstateUsersReply += value; } }
             remove { lock (m_EstateUsersReply_Lock) { m_EstateUsersReply -= value; } }
         }
-
 
         /// <summary>The event subscribers. null if no subscribers</summary>
         private EventHandler<EstateGroupsReplyEventArgs>? m_EstateGroupsReply;
@@ -390,7 +348,6 @@ namespace LibreMetaverse
             add { lock (m_EstateCovenantReply_Lock) { m_EstateCovenantReply += value; } }
             remove { lock (m_EstateCovenantReply_Lock) { m_EstateCovenantReply -= value; } }
         }
-
 
         /// <summary>The event subscribers. null if no subscribers</summary>
         private EventHandler<EstateUpdateInfoReplyEventArgs>? m_EstateUpdateInfoReply;
@@ -729,7 +686,6 @@ namespace LibreMetaverse
         public void SetRegionInfoUdp(bool blockTerraform, bool blockFly, bool allowDamage, bool allowLandResell, 
             bool restrictPushing, bool allowParcelJoinDivide, float agentLimit, float objectBonus, RegionMaturity maturity)
         {
-
             var listParams = new List<string>
             {
                 blockTerraform ? "Y" : "N",
@@ -1546,6 +1502,95 @@ namespace LibreMetaverse
 
         #endregion
 
+        #region Voice Moderation
+
+        /// <summary>
+        /// Mutes or unmutes one resident's nearby (spatially-proximate) voice chat, via the
+        /// SpatialVoiceModerationRequest capability. Mirrors
+        /// LLNearbyVoiceModeration::requestMuteIndividual (llnearbyvoicemoderation.cpp):
+        /// POST {"operand":"mute"|"unmute","agent_id":&lt;uuid&gt;}. The simulator itself gates
+        /// who may call this to estate managers and parcel owners/moderators -- this library does
+        /// not duplicate that check client-side.
+        /// </summary>
+        /// <param name="agentID">UUID of the resident to mute or unmute</param>
+        /// <param name="mute">True to mute, false to unmute</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <returns>True if the simulator accepted the request</returns>
+        public async Task<bool> SetNearbyVoiceMutedAsync(UUID agentID, bool mute, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            Uri? cap = Client.Network.CurrentSim?.Caps?.CapabilityURI("SpatialVoiceModerationRequest");
+            if (cap == null)
+            {
+                Logger.Warn("SpatialVoiceModerationRequest capability not available.", Client);
+                return false;
+            }
+
+            var body = new OSDMap
+            {
+                ["operand"] = OSD.FromString(mute ? "mute" : "unmute"),
+                ["agent_id"] = OSD.FromUUID(agentID)
+            };
+
+            try
+            {
+                var (response, _) = await Client.HttpCapsClient.PostAsync(cap, OSDFormat.Xml, body, cancellationToken).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                {
+                    Logger.Warn($"SpatialVoiceModerationRequest POST non-success status: {response.StatusCode}", Client);
+                }
+                return response.IsSuccessStatusCode;
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                Logger.Error($"Failed setting nearby voice mute for {agentID}", ex, Client);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Mutes or unmutes nearby (spatially-proximate) voice chat for every resident in the
+        /// current region, via the SpatialVoiceModerationRequest capability. Mirrors
+        /// LLNearbyVoiceModeration::requestMuteAll: POST {"operand":"mute_all"|"unmute_all"}.
+        /// </summary>
+        /// <param name="mute">True to mute everyone, false to unmute everyone</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <returns>True if the simulator accepted the request</returns>
+        public async Task<bool> SetNearbyVoiceMutedForAllAsync(bool mute, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            Uri? cap = Client.Network.CurrentSim?.Caps?.CapabilityURI("SpatialVoiceModerationRequest");
+            if (cap == null)
+            {
+                Logger.Warn("SpatialVoiceModerationRequest capability not available.", Client);
+                return false;
+            }
+
+            var body = new OSDMap
+            {
+                ["operand"] = OSD.FromString(mute ? "mute_all" : "unmute_all")
+            };
+
+            try
+            {
+                var (response, _) = await Client.HttpCapsClient.PostAsync(cap, OSDFormat.Xml, body, cancellationToken).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                {
+                    Logger.Warn($"SpatialVoiceModerationRequest POST non-success status: {response.StatusCode}", Client);
+                }
+                return response.IsSuccessStatusCode;
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                Logger.Error("Failed setting nearby voice mute for all residents", ex, Client);
+                return false;
+            }
+        }
+
+        #endregion
+
         #region IDisposable
 
         /// <summary>
@@ -1825,7 +1870,6 @@ namespace LibreMetaverse
             this.Timestamp = timestamp;
             this.EstateName = estateName;
             this.EstateOwnerID = estateOwnerID;
-
         }
     }
 
@@ -1866,7 +1910,6 @@ namespace LibreMetaverse
             this.EstateID = estateID;
             this.Flags = flags;
             this.SunHour = sunHour;
-
         }
     }
     #endregion

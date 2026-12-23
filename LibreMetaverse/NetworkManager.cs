@@ -84,29 +84,14 @@ namespace LibreMetaverse
         /// Holds a simulator reference and a serialized packet, these structs are put in
         /// the packet outbox for sending
         /// </summary>
-        public class OutgoingPacket
+        public class OutgoingPacket : OutgoingDatagram
         {
             /// <summary>Reference to the simulator this packet is destined for</summary>
             public readonly Simulator Simulator;
-            /// <summary>Packet that needs to be sent</summary>
-            public readonly UDPPacketBuffer Buffer;
-            /// <summary>Sequence number of the wrapped packet</summary>
-            public uint SequenceNumber;
-            /// <summary>Number of times this packet has been resent</summary>
-            public int ResendCount;
-            /// <summary>Environment.TickCount when this packet was last sent over the wire</summary>
-            public int TickCount;
-            /// <summary>Type of the packet</summary>
-            public PacketType Type;
 
-            public OutgoingPacket(Simulator simulator, UDPPacketBuffer buffer, PacketType type)
+            public OutgoingPacket(Simulator simulator, UDPPacketBuffer buffer, PacketType type) : base(buffer, type)
             {
                 Simulator = simulator;
-                Buffer = buffer;
-                SequenceNumber = 0;
-                ResendCount = 0;
-                TickCount = 0;
-                Type = type;
             }
         }
 
@@ -590,7 +575,7 @@ namespace LibreMetaverse
         /// <returns></returns>
         public Simulator? Connect(IPAddress ip, ushort port, ulong handle, bool setDefault, Uri? seedcaps)
         {
-            return Connect(ip, port, handle, setDefault, seedcaps, Simulator.DefaultRegionSizeX, Simulator.DefaultRegionSizeY);
+            return Connect(ip, port, handle, setDefault, seedcaps, RegionDefaults.SizeX, RegionDefaults.SizeY);
         }
         /// <summary>
         /// Connect to a simulator
@@ -621,7 +606,7 @@ namespace LibreMetaverse
         /// <param name="seedcaps"></param>
         /// <returns></returns>
         public Simulator? Connect(IPEndPoint endPoint, ulong handle, bool setDefault, Uri? seedcaps) {
-            return Connect(endPoint, handle, setDefault, seedcaps, Simulator.DefaultRegionSizeX, Simulator.DefaultRegionSizeY);
+            return Connect(endPoint, handle, setDefault, seedcaps, RegionDefaults.SizeX, RegionDefaults.SizeY);
         }
         /// <summary>
         /// Connect to a simulator
@@ -731,21 +716,52 @@ namespace LibreMetaverse
             if (setDefault)
             {
                 Logger.Info($"Moving to another simulator; sending CompleteAgentMovement to {simulator.Name}", Client);
-                // Move in to this simulator
-                simulator.handshakeComplete = false;
-                simulator.UseCircuitCode(true);
-                Client.Self.CompleteAgentMovement(simulator);
 
-                // We're already connected to this server, but need to set it to the default
-                SetCurrentSim(simulator, seedcaps);
-
-                // Send an initial AgentUpdate to complete our movement in to the sim
-                if (Client.Settings.Agent.SendUpdates)
+                // Marks this simulator as actively being adopted, so a concurrently in-flight
+                // ConnectAsync's own handshake-timeout cleanup (on this same Simulator, from an
+                // earlier neighbor connect) won't disconnect it out from under this move-in.
+                simulator.isBeingMovedInto = true;
+                try
                 {
-                    Client.Self.Movement.SendUpdate(true, simulator);
-                }
+                    // Move in to this simulator
+                    bool circuitReady;
+                    if (ReuseCircuitForMoveIn(simulator))
+                    {
+                        Logger.Debug($"Circuit to {simulator.Name} is up; moving in without a new UseCircuitCode", Client);
+                        circuitReady = true;
+                    }
+                    else
+                    {
+                        simulator.handshakeComplete = false;
+                        circuitReady = simulator.UseCircuitCodeAsync(true).GetAwaiter().GetResult();
+                        if (!circuitReady)
+                        {
+                            Logger.Error($"Failed to get ACK for UseCircuitCode while moving in to {simulator.Name}", Client);
+                        }
+                    }
 
-                return simulator;
+                    if (!circuitReady)
+                    {
+                        return null;
+                    }
+
+                    Client.Self.CompleteAgentMovement(simulator);
+
+                    // We're already connected to this server, but need to set it to the default
+                    SetCurrentSim(simulator, seedcaps);
+
+                    // Send an initial AgentUpdate to complete our movement in to the sim
+                    if (Client.Settings.Agent.SendUpdates)
+                    {
+                        Client.Self.Movement.SendUpdate(true, simulator);
+                    }
+
+                    return simulator;
+                }
+                finally
+                {
+                    simulator.isBeingMovedInto = false;
+                }
             }
 
             // Already connected to this simulator and wasn't asked to set it as the default,
@@ -956,40 +972,29 @@ namespace LibreMetaverse
             // Send a CloseCircuit packet to simulators if we are initiating the disconnect
             bool sendCloseCircuit = (type == DisconnectType.ClientInitiated || type == DisconnectType.NetworkTimeout);
 
+            // Take the other simulators out under the lock, and disconnect them outside it: the handlers of
+            // SimDisconnected and the teardown of a simulator should not run holding it.
+            List<Simulator> others;
             _simulatorsLock.EnterWriteLock();
             try
             {
-                // Disconnect all simulators except the current one
-                foreach (var sim in Simulators.Where(t => t != null && t != CurrentSim))
-                {
-                    bool wasConnected = sim.Connected;
-                    sim.Disconnect(sendCloseCircuit);
-
-                    // Fire the SimDisconnected event if a handler is registered
-                    if (m_SimDisconnected != null)
-                    {
-                        OnSimDisconnected(new SimDisconnectedEventArgs(sim, type, wasConnected));
-                    }
-                }
-
+                others = Simulators.Where(t => t != null && t != CurrentSim).ToList();
                 Simulators.Clear();
             }
             finally { _simulatorsLock.ExitWriteLock(); }
 
-            if (CurrentSim != null)
+            // Disconnect all simulators except the current one
+            await DisconnectSimulatorsAsync(others, type, sendCloseCircuit).ConfigureAwait(false);
+
+            // Kill the connection to the current simulator
+            var current = CurrentSim;
+            if (current != null)
             {
-                bool wasConnected = CurrentSim.Connected;
-
-                // Kill the connection to the current simulator
-                CurrentSim.Disconnect(sendCloseCircuit);
-
-                // Fire the SimDisconnected event if a handler is registered
-                if (m_SimDisconnected != null)
-                {
-                    OnSimDisconnected(new SimDisconnectedEventArgs(CurrentSim, type, wasConnected));
-                }
+                await DisconnectSimulatorsAsync(new List<Simulator> { current }, type, sendCloseCircuit).ConfigureAwait(false);
             }
-            
+
+            Logger.Debug("Shutdown: stopping the packet processors", Client);
+
             // Cancel background processors first to speed up shutdown
             if (_cts != null)
             {
@@ -1012,10 +1017,64 @@ namespace LibreMetaverse
             Connected = false;
 
             // Fire the disconnected callback
+            Logger.Debug($"Shutdown: raising Disconnected ({type})", Client);
             if (m_Disconnected != null)
             {
                 OnDisconnected(new DisconnectedEventArgs(type, message));
             }
+        }
+
+        /// <summary>
+        /// How long a shutdown waits for simulators to disconnect. One that is stuck, say tearing down capabilities of a
+        /// simulator which has stopped answering, must not keep <see cref="Disconnected"/> from being raised: nothing
+        /// that depends on it, such as a reconnect, could start.
+        /// </summary>
+        internal static TimeSpan SimulatorDisconnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+        /// <summary>
+        /// Disconnect simulators together, wait for them for no longer than <see cref="SimulatorDisconnectTimeout"/>,
+        /// and raise <see cref="SimDisconnected"/> for each
+        /// </summary>
+        private async Task DisconnectSimulatorsAsync(List<Simulator> sims, DisconnectType type, bool sendCloseCircuit)
+        {
+            if (sims.Count == 0) { return; }
+
+            var wasConnected = sims.Select(sim => sim.Connected).ToList();
+            var finished = await RunBoundedAsync(
+                sims.Select<Simulator, Action>(sim => () => sim.Disconnect(sendCloseCircuit)).ToList(),
+                SimulatorDisconnectTimeout).ConfigureAwait(false);
+
+            for (var i = 0; i < sims.Count; i++)
+            {
+                if (!finished[i])
+                {
+                    Logger.Warn($"Shutdown: {sims[i]} did not disconnect within {SimulatorDisconnectTimeout.TotalSeconds:0.#} seconds, " +
+                                "continuing without waiting for it", Client);
+                }
+
+                // Fire the SimDisconnected event if a handler is registered
+                if (m_SimDisconnected != null)
+                {
+                    OnSimDisconnected(new SimDisconnectedEventArgs(sims[i], type, wasConnected[i]));
+                }
+            }
+        }
+
+        /// <summary>
+        /// Run actions at the same time, and wait for them for no longer than a timeout. An action which does not finish is
+        /// left running. One which throws is logged and counts as finished.
+        /// </summary>
+        /// <returns>For each action, whether it finished in time</returns>
+        internal static async Task<bool[]> RunBoundedAsync(IReadOnlyList<Action> actions, TimeSpan timeout)
+        {
+            var tasks = actions.Select(action => Task.Run(() =>
+            {
+                try { action(); }
+                catch (Exception ex) { Logger.Debug("Shutdown: an action threw", ex); }
+            })).ToArray();
+
+            await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(timeout)).ConfigureAwait(false);
+            return tasks.Select(t => t.IsCompleted).ToArray();
         }
 
         internal void RemoveSimulator(Simulator simulator)
@@ -1173,6 +1232,16 @@ namespace LibreMetaverse
             {
                 Logger.Error("IncomingPacketHandler fatal exception: " + ex, ex, Client);
             }
+        }
+
+        /// <summary>
+        /// With <see cref="AgentSettings.FastRegionCrossing"/>, crossing in to a simulator whose circuit is already
+        /// connected and handshaken goes straight to CompleteAgentMovement, as the Second Life viewer does
+        /// </summary>
+        internal bool ReuseCircuitForMoveIn(Simulator simulator)
+        {
+            return Client.Settings.Agent.FastRegionCrossing && Client.Self.IsCrossingRegion
+                && simulator.Connected && simulator.HandshakeComplete;
         }
 
         private void SetCurrentSim(Simulator simulator, Uri? seedcaps)
@@ -1448,7 +1517,7 @@ namespace LibreMetaverse
                     AgentID = Client.Self.AgentID,
                     SessionID = Client.Self.SessionID
                 },
-                RegionInfo = { Flags = 0x1 | 0x2 | 0x4 } // 0x3 == 
+                RegionInfo = { Flags = RegionHandshakeReplyFlags(simulator) }
             };
             SendPacket(reply, simulator);
 
@@ -1456,6 +1525,18 @@ namespace LibreMetaverse
             simulator.connected = true;
             simulator.handshakeComplete = true;
             simulator.ConnectedEvent.Set();
+        }
+
+        /// <summary>
+        /// RegionHandshakeReply flags: 0x1 send all cacheable objects, 0x2 our object cache is empty (send full
+        /// updates rather than cache probes), 0x4 we support self appearance. 0x2 is left out when
+        /// <see cref="ObjectManager.CacheProvider"/> already has entries for this region.
+        /// </summary>
+        internal uint RegionHandshakeReplyFlags(Simulator simulator)
+        {
+            const uint flags = 0x1 | 0x2 | 0x4;
+            var cache = Client.Objects?.CacheProvider;
+            return cache != null && cache.HasEntries(simulator.Handle, simulator.ID) ? flags & ~0x2u : flags;
         }
 
         protected void EnableSimulatorHandler(string capsKey, IMessage message, Simulator simulator)

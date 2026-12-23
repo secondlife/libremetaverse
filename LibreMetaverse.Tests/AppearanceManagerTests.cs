@@ -1,4 +1,9 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 
 namespace LibreMetaverse.Tests
@@ -28,6 +33,108 @@ namespace LibreMetaverse.Tests
                 Assert.That(packet.VisualParam.Select(block => block.ParamValue),
                     Is.EqualTo(expectedValues));
             });
+        }
+
+        private static InventoryWearable Alpha() => new InventoryWearable(UUID.Random())
+        {
+            AssetType = AssetType.Clothing,
+            WearableType = WearableType.Alpha,
+            AssetUUID = UUID.Random()
+        };
+
+        private static UUID[] WornAlphas(GridClient client) =>
+            client.Appearance.GetWearablesByType().TryGetValue(WearableType.Alpha, out var worn)
+                ? worn.Select(w => w.ItemID).ToArray()
+                : new UUID[0];
+
+        [Test]
+        public void AddToOutfit_Replace_TakesOffOnlyTheTopLayer()
+        {
+            var client = new GridClient();
+            var a = Alpha();
+            var b = Alpha();
+            var c = Alpha();
+            client.Appearance.AddToOutfit(new System.Collections.Generic.List<InventoryItem> { a, b }, false);
+
+            client.Appearance.AddToOutfit(c, true);
+
+            Assert.That(WornAlphas(client), Is.EqualTo(new[] { a.UUID, c.UUID }), "the other alpha stays on, the top one is replaced");
+        }
+
+        [Test]
+        public void AddToOutfit_Replace_WithNothingWornOfTheType_JustAdds()
+        {
+            var client = new GridClient();
+            var a = Alpha();
+
+            client.Appearance.AddToOutfit(a, true);
+
+            Assert.That(WornAlphas(client), Is.EqualTo(new[] { a.UUID }));
+        }
+
+        [Test]
+        public void AddToOutfit_Add_KeepsEveryLayer_UpToTheTotalLimit()
+        {
+            var client = new GridClient();
+            var layers = Enumerable.Range(0, 6).Select(_ => Alpha()).ToList();
+
+            client.Appearance.AddToOutfit(layers.Cast<InventoryItem>().ToList(), false);
+
+            Assert.That(WornAlphas(client), Is.EqualTo(layers.Select(l => l.UUID)), "there is no per-type limit below the total");
+        }
+
+        [Test]
+        public void AddToOutfit_WhenAllLayersAreUsed_TheTopLayerOfTheTypeIsGivenUp()
+        {
+            var client = new GridClient();
+            var layers = Enumerable.Range(0, AppearanceManager.WEARABLE_COUNT_MAX).Select(_ => Alpha()).ToList();
+            client.Appearance.AddToOutfit(layers.Cast<InventoryItem>().ToList(), false);
+
+            var extra = Alpha();
+            client.Appearance.AddToOutfit(extra, false);
+
+            Assert.That(WornAlphas(client), Is.EqualTo(layers.Take(layers.Count - 1).Select(l => l.UUID).Append(extra.UUID)));
+        }
+
+        [Test]
+        public void AddToOutfit_ReplaceSeveralAtOnce_OnlyTheFirstReplaces()
+        {
+            var client = new GridClient();
+            var x = Alpha();
+            var y = Alpha();
+            var n1 = Alpha();
+            var n2 = Alpha();
+            client.Appearance.AddToOutfit(new System.Collections.Generic.List<InventoryItem> { x, y }, false);
+
+            client.Appearance.AddToOutfit(new System.Collections.Generic.List<InventoryItem> { n1, n2 }, true);
+
+            Assert.That(WornAlphas(client), Is.EqualTo(new[] { x.UUID, n1.UUID, n2.UUID }), "like the viewer, the rest are added");
+        }
+
+        [Test]
+        public void AddToOutfit_AnItemThatIsAlreadyWorn_IsNotAddedAgain()
+        {
+            var client = new GridClient();
+            var a = Alpha();
+            client.Appearance.AddToOutfit(a, false);
+
+            client.Appearance.AddToOutfit(a, false);
+
+            Assert.That(WornAlphas(client), Is.EqualTo(new[] { a.UUID }));
+        }
+
+        [Test]
+        public void AddToOutfit_Bodyparts_AlwaysReplace()
+        {
+            var client = new GridClient();
+            var first = new InventoryWearable(UUID.Random()) { AssetType = AssetType.Bodypart, WearableType = WearableType.Hair, AssetUUID = UUID.Random() };
+            var second = new InventoryWearable(UUID.Random()) { AssetType = AssetType.Bodypart, WearableType = WearableType.Hair, AssetUUID = UUID.Random() };
+            client.Appearance.AddToOutfit(first, false);
+
+            client.Appearance.AddToOutfit(second, false);
+
+            var hair = client.Appearance.GetWearablesByType()[WearableType.Hair].Select(w => w.ItemID).ToArray();
+            Assert.That(hair, Is.EqualTo(new[] { second.UUID }));
         }
 
         [Test]
@@ -333,6 +440,86 @@ namespace LibreMetaverse.Tests
             foreach (var v in versions)
                 client.Appearance.UpdateLastReceivedCOFVersion(v);
             Assert.That(client.Appearance.LastUpdateReceivedCOFVersion, Is.EqualTo(10));
+        }
+
+        [Test]
+        public async Task WaitForAttachmentConfirmationAsync_EmptyInput_ReturnsEmptySetImmediately()
+        {
+            var client = new GridClient();
+            var sw = Stopwatch.StartNew();
+
+            var confirmed = await client.Appearance.WaitForAttachmentConfirmationAsync(
+                new List<UUID>(), TimeSpan.FromSeconds(30));
+
+            Assert.That(confirmed, Is.Empty);
+            Assert.That(sw.Elapsed, Is.LessThan(TimeSpan.FromSeconds(1)), "should not wait at all for an empty request");
+        }
+
+        [Test]
+        public async Task WaitForAttachmentConfirmationAsync_NeverConfirmed_TimesOutAndReturnsEmptySet()
+        {
+            var client = new GridClient();
+            var itemIds = new List<UUID> { UUID.Random(), UUID.Random() };
+            var timeout = TimeSpan.FromMilliseconds(200);
+            var sw = Stopwatch.StartNew();
+
+            var confirmed = await client.Appearance.WaitForAttachmentConfirmationAsync(itemIds, timeout);
+
+            Assert.That(confirmed, Is.Empty, "nothing ever arrived, so nothing should be reported confirmed");
+            // Timer resolution can fire Task.Delay a hair early; assert it actually waited, not the exact duration.
+            Assert.That(sw.Elapsed, Is.GreaterThan(TimeSpan.FromMilliseconds(timeout.TotalMilliseconds / 2)), "should actually wait for roughly the timeout, not return early");
+        }
+
+        [Test]
+        public void WaitForAttachmentConfirmationAsync_CallerTokenCancelled_ThrowsOperationCanceledException()
+        {
+            var client = new GridClient();
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            Assert.That(async () => await client.Appearance.WaitForAttachmentConfirmationAsync(
+                    new List<UUID> { UUID.Random() }, TimeSpan.FromSeconds(30), cts.Token),
+                Throws.InstanceOf<OperationCanceledException>());
+        }
+
+        [Test]
+        public async Task WaitForDetachConfirmationAsync_EmptyInput_ReturnsEmptySetImmediately()
+        {
+            var client = new GridClient();
+            var sw = Stopwatch.StartNew();
+
+            var confirmed = await client.Appearance.WaitForDetachConfirmationAsync(
+                new List<UUID>(), TimeSpan.FromSeconds(30));
+
+            Assert.That(confirmed, Is.Empty);
+            Assert.That(sw.Elapsed, Is.LessThan(TimeSpan.FromSeconds(1)), "should not wait at all for an empty request");
+        }
+
+        [Test]
+        public async Task WaitForDetachConfirmationAsync_NeverConfirmed_TimesOutAndReturnsEmptySet()
+        {
+            var client = new GridClient();
+            var itemIds = new List<UUID> { UUID.Random(), UUID.Random() };
+            var timeout = TimeSpan.FromMilliseconds(200);
+            var sw = Stopwatch.StartNew();
+
+            var confirmed = await client.Appearance.WaitForDetachConfirmationAsync(itemIds, timeout);
+
+            Assert.That(confirmed, Is.Empty, "nothing was ever killed, so nothing should be reported confirmed");
+            // Timer resolution can fire Task.Delay a hair early; assert it actually waited, not the exact duration.
+            Assert.That(sw.Elapsed, Is.GreaterThan(TimeSpan.FromMilliseconds(timeout.TotalMilliseconds / 2)), "should actually wait for roughly the timeout, not return early");
+        }
+
+        [Test]
+        public void WaitForDetachConfirmationAsync_CallerTokenCancelled_ThrowsOperationCanceledException()
+        {
+            var client = new GridClient();
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            Assert.That(async () => await client.Appearance.WaitForDetachConfirmationAsync(
+                    new List<UUID> { UUID.Random() }, TimeSpan.FromSeconds(30), cts.Token),
+                Throws.InstanceOf<OperationCanceledException>());
         }
     }
 }

@@ -44,7 +44,7 @@ namespace LibreMetaverse
     public partial class InventoryManager : IDisposable
     {
         /// <summary>Used for converting shadow_id to asset_id</summary>
-        public static readonly UUID MAGIC_ID = new UUID("3c115e51-04f4-523c-9fa6-98aff1034730");
+        public static readonly UUID MAGIC_ID = InventoryHelpers.MagicId;
         public static Task<List<InventoryBase>> NoResults => Task.FromResult(new List<InventoryBase>());
         /// <summary>Maximum items allowed to give</summary>
         public const int MAX_GIVE_ITEMS = 66; // viewer code says 66, but 42 in the notification
@@ -1535,6 +1535,25 @@ namespace LibreMetaverse
         }
 
         /// <summary>
+        /// Creates a new script in the agent's inventory, and returns it when confirmed by the server.
+        /// The language is sent as the subtype of the item, on which a grid with Lua picks the default script
+        /// of that language.
+        /// </summary>
+        /// <param name="parentFolder">The folder to create the script in</param>
+        /// <param name="name">The name of the script</param>
+        /// <param name="description">The description of the script</param>
+        /// <param name="subtype">The language of the script. <see cref="ScriptSubtype.Lua"/> only works on a grid with
+        /// Lua, see <see cref="SimulatorFeatures.LuaScriptsEnabled"/></param>
+        /// <param name="nextOwnerMask">The permissions of the next owner</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        public Task<InventoryItem?> CreateScriptAsync(UUID parentFolder, string name, string description,
+            ScriptSubtype subtype, PermissionMask nextOwnerMask, CancellationToken cancellationToken = default)
+        {
+            return CreateItemAsync(parentFolder, name, description, AssetType.LSLText, UUID.Zero, InventoryType.LSL,
+                (WearableType)(byte)subtype, nextOwnerMask, cancellationToken);
+        }
+
+        /// <summary>
         /// Creates a new inventory folder
         /// </summary>
         /// <param name="parentID">ID of the folder to put this folder in</param>
@@ -1940,25 +1959,7 @@ namespace LibreMetaverse
         /// <returns><see cref="InventoryItem"/> with the type and id passed</returns>
         public static InventoryItem CreateInventoryItem(InventoryType type, UUID id)
         {
-            switch (type)
-            {
-                case InventoryType.Texture: return new InventoryTexture(id);
-                case InventoryType.Sound: return new InventorySound(id);
-                case InventoryType.CallingCard: return new InventoryCallingCard(id);
-                case InventoryType.Landmark: return new InventoryLandmark(id);
-                case InventoryType.Object: return new InventoryObject(id);
-                case InventoryType.Notecard: return new InventoryNotecard(id);
-                case InventoryType.Category: return new InventoryCategory(id);
-                case InventoryType.LSL: return new InventoryLSL(id);
-                case InventoryType.Snapshot: return new InventorySnapshot(id);
-                case InventoryType.Attachment: return new InventoryAttachment(id);
-                case InventoryType.Wearable: return new InventoryWearable(id);
-                case InventoryType.Animation: return new InventoryAnimation(id);
-                case InventoryType.Gesture: return new InventoryGesture(id);
-                case InventoryType.Settings: return new InventorySettings(id);
-                case InventoryType.Material: return new InventoryMaterial(id);
-                default: return new InventoryItem(type, id);
-            }
+            return InventoryHelpers.CreateInventoryItem(type, id);
         }
 
         /// <summary>
@@ -2026,7 +2027,7 @@ namespace LibreMetaverse
         /// <returns>Deobfuscated asset_id value</returns>
         public static UUID DecryptShadowID(UUID shadowID)
         {
-            return shadowID ^ MAGIC_ID;
+            return InventoryHelpers.DecryptShadowID(shadowID);
         }
 
         /// <summary>
@@ -2036,7 +2037,7 @@ namespace LibreMetaverse
         /// <returns>Obfuscated shadow_id value</returns>
         public static UUID EncryptAssetID(UUID assetID)
         {
-            return assetID ^ MAGIC_ID;
+            return InventoryHelpers.EncryptAssetID(assetID);
         }
 
         private uint RegisterItemCreatedCallback(ItemCreatedCallback callback)

@@ -38,10 +38,19 @@ using System.Threading.Tasks;
 
 namespace LibreMetaverse
 {
+    /// <summary>Which profile picture slot <see cref="AgentManager.UploadProfileImageAsync"/> uploads to.</summary>
+    public enum ProfileImageType
+    {
+        /// <summary>The main ("Second Life") profile picture.</summary>
+        SecondLife,
+        /// <summary>The "First Life" profile picture.</summary>
+        FirstLife
+    }
+
     /// <summary>
     /// Manager class for our own avatar
     /// </summary>
-    public partial class AgentManager
+    public partial class AgentManager : IDisposable
     {
         #region Delegates
         #endregion Delegates
@@ -671,6 +680,21 @@ namespace LibreMetaverse
 
         /// <summary>Your (client) avatar ID, local to the current region/sim</summary>
         public uint LocalID => localID;
+
+        /// <summary>
+        /// Whether a local ID observed in <paramref name="simulator"/> is our own avatar. Local IDs are
+        /// only unique within one simulator, so comparing one against <see cref="LocalID"/> alone is
+        /// unsafe wherever more than one simulator's objects may be in play -- e.g. with
+        /// <see cref="Settings.MultipleSims"/> neighbor regions connected, or any event whose simulator
+        /// did not just come from <see cref="NetworkManager.CurrentSim"/>. Mirrors the reference viewer,
+        /// which never looks up a local ID without the simulator it came from
+        /// (LLViewerObjectList::getUUIDFromLocal/setUUIDAndLocal key every lookup by
+        /// (simulator, local id), never by local id alone).
+        /// </summary>
+        /// <param name="simulator">The simulator <paramref name="localId"/> was observed in</param>
+        /// <param name="localId">The local ID to check</param>
+        public bool IsSelfIn(Simulator simulator, uint localId) =>
+            simulator == Client.Network.CurrentSim && localId == localID;
 
         /// <summary>Where the avatar started at login. Can be "last", "home" 
         /// or a login <see cref="T:LibreMetaverse.URI"/></summary>
@@ -1642,6 +1666,59 @@ namespace LibreMetaverse
         }
 
         /// <summary>
+        /// Sets home location to the agent's current position via the modern HomeLocation
+        /// capability (LLAgent::requestSetHome's own path in the SL C++ viewer, which no longer
+        /// sends the legacy UDP SetStartLocationRequest at all). Falls back to that legacy
+        /// packet (<see cref="SetHome"/>) when the capability isn't available (older/third-party
+        /// grids) -- that fallback has no confirmation of its own, so this method returns false
+        /// for it.
+        /// </summary>
+        /// <param name="cancellationToken">Cancellation token for the request</param>
+        /// <returns>True if the simulator capability confirmed the new home location</returns>
+        public async Task<bool> SetHomeAsync(CancellationToken cancellationToken = default)
+        {
+            Uri? cap = Client.Network.CurrentSim?.Caps?.CapabilityURI("HomeLocation");
+            if (cap == null)
+            {
+                SetHome();
+                return false;
+            }
+
+            var pos = Client.Self.SimPosition;
+            var lookAt = Movement.Camera.AtAxis;
+            OSDMap request = new OSDMap
+            {
+                ["HomeLocation"] = new OSDMap
+                {
+                    ["LocationId"] = 1,
+                    ["LocationPos"] = new OSDMap { ["X"] = pos.X, ["Y"] = pos.Y, ["Z"] = pos.Z },
+                    ["LocationLookAt"] = new OSDMap { ["X"] = lookAt.X, ["Y"] = lookAt.Y, ["Z"] = lookAt.Z }
+                }
+            };
+
+            try
+            {
+                var (response, data) = await Client.HttpCapsClient.PostAsync(cap, OSDFormat.Xml, request, cancellationToken).ConfigureAwait(false);
+                if (data == null)
+                {
+                    Logger.Warn("HomeLocation capability returned no data.", Client);
+                    return false;
+                }
+
+                OSD result = OSDParser.Deserialize(data);
+                bool success = result is OSDMap map && map.TryGetValue("success", out var successVal) && successVal.AsBoolean();
+                if (!success)
+                    Logger.Warn("HomeLocation capability reported failure.", Client);
+                return success;
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                Logger.Warn("Failed to call HomeLocation capability: ", ex, Client);
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Move an agent in to a simulator. This packet is the last packet
         /// needed to complete the transition in to a new simulator
         /// </summary>
@@ -1905,6 +1982,74 @@ namespace LibreMetaverse
                 success = false;
             }
             return new AgentAccessEventArgs(success, AgentAccess);
+        }
+
+        /// <summary>
+        /// Uploads a new agent profile picture via the UploadAgentProfileImage capability -- a
+        /// two-phase flow (LLProfileImagePicker's own post_profile_image_coro/post_profile_image
+        /// in the SL C++ viewer): phase 1 POSTs which slot is being replaced to the capability
+        /// and gets back a one-time uploader URL; phase 2 POSTs the raw J2C bytes to that URL and
+        /// gets back the new asset's UUID. The caller is responsible for J2K-encoding the image
+        /// (LibreMetaverse has no rendering/snapshot pipeline of its own).
+        /// </summary>
+        /// <param name="imageType">Which profile picture slot to upload to</param>
+        /// <param name="j2cImageData">Raw J2K-encoded image bytes</param>
+        /// <param name="cancellationToken">Cancellation token for the request</param>
+        /// <returns>The new image asset UUID, or null if the capability is unavailable or the upload fails</returns>
+        public async Task<UUID?> UploadProfileImageAsync(ProfileImageType imageType, byte[] j2cImageData,
+            CancellationToken cancellationToken = default)
+        {
+            if (j2cImageData == null) { throw new ArgumentNullException(nameof(j2cImageData)); }
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var cap = Client.Network.CurrentSim?.Caps?.CapabilityURI(UPDATE_AGENT_PROFILE_IMG_CAP);
+            if (cap == null)
+            {
+                Logger.Warn($"{UPDATE_AGENT_PROFILE_IMG_CAP} capability unavailable.", Client);
+                return null;
+            }
+
+            OSDMap request = new OSDMap
+            {
+                ["profile-image-asset"] = imageType == ProfileImageType.FirstLife ? "fl_image_id" : "sl_image_id"
+            };
+
+            try
+            {
+                var (metaResponse, metaData) = await Client.HttpCapsClient.PostAsync(cap, OSDFormat.Xml, request, cancellationToken).ConfigureAwait(false);
+                if (metaData == null)
+                {
+                    Logger.Warn($"{UPDATE_AGENT_PROFILE_IMG_CAP} response contained no data.", Client);
+                    return null;
+                }
+
+                if (OSDParser.Deserialize(metaData) is not OSDMap metaMap || !metaMap.TryGetValue("uploader", out var uploaderVal))
+                {
+                    Logger.Warn($"{UPDATE_AGENT_PROFILE_IMG_CAP} response contained no uploader URL.", Client);
+                    return null;
+                }
+
+                var uploaderUri = new Uri(uploaderVal.AsString());
+                var (uploadResponse, uploadData) = await Client.HttpCapsClient.PostAsync(uploaderUri, "application/jp2", j2cImageData, cancellationToken).ConfigureAwait(false);
+                if (uploadData == null || OSDParser.Deserialize(uploadData) is not OSDMap resultMap || resultMap["state"].AsString() != "complete")
+                {
+                    Logger.Warn("Profile image upload did not complete.", Client);
+                    return null;
+                }
+
+                if (!resultMap.TryGetValue("new_asset", out var newAssetVal))
+                {
+                    Logger.Warn("Profile image upload reported complete but returned no new_asset id.", Client);
+                    return null;
+                }
+
+                return newAssetVal.AsUUID();
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                Logger.Error("Failed uploading profile image", ex, Client);
+                return null;
+            }
         }
 
         /// <summary>
